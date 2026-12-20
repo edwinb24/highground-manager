@@ -12,8 +12,9 @@ const MetricsPage = (() => {
         performance: 'Performance', missing_test: 'Missing test', documentation: 'Documentation', out_of_scope: 'Out of scope',
     }
     const LEVELS = {architecture: 'Architecture', types_lint: 'Types or lint', test: 'Test', rule: 'Rule'}
+    const SIZE_TONES = {Tiny: 'tiny', Small: 'small', Medium: 'medium', Large: 'large'}
     const page = {container: null, open: false, timer: null, request: 0, controller: null, loading: false,
-        payload: null, loadedAt: 0, failure: null, built: false, tab: 'errors', period: null}
+        payload: null, loadedAt: 0, failure: null, built: false, tab: 'summary', period: null}
     const parts = {}
     const {node} = MetricsChart
 
@@ -109,6 +110,60 @@ const MetricsPage = (() => {
     }
 
     // ---- tabs ----
+    // The size of the tasks that were closed in a period (a week or "all").
+    function sizesCard(title, period) {
+        const box = card(title, {note: period === ALL ? 'All weeks' : weekName(period)})
+        const report = page.payload.reports[period].cost
+        if (report.failed) box.append(empty(report.failed))
+        else if (!report.closed) box.append(empty('No task was closed in this period.'))
+        else {
+            box.append(MetricsChart.pie({name: `${title}, ${count(report.closed, 'task')}`, slices: report.sizes.map(size => (
+                {label: size.label, value: size.closed, tone: SIZE_TONES[size.label] || 'none'}))}))
+        }
+        return box
+    }
+
+    function autoMergeCard(report) {
+        const box = card('PRs marked for auto-merge', {note: 'The tripwire stops a tiny or small PR that needs your review, for example because it adds a package.'})
+        if (report.failed) box.append(empty(report.failed))
+        else if (!report.recorded) box.append(empty(`Merge decisions were not recorded in ${periodName()}. ${startText('gate')}`))
+        else {
+            box.append(report.merged + report.stopped ? MetricsChart.pie({name: 'PRs marked for auto-merge', slices: [
+                {label: 'Merged automatically', value: report.merged, tone: 'main'},
+                {label: 'Stopped by the tripwire', value: report.stopped, tone: 'second'},
+            ]}) : empty(`No PR was marked for auto-merge in ${periodName()}.`))
+        }
+        return box
+    }
+
+    function handReviewCard(report) {
+        const box = card('Tasks that you reviewed by hand', {note: 'Closed tasks, by whether you asked for a change.'})
+        if (report.failed) box.append(empty(report.failed))
+        else if (!report.recorded) box.append(empty(`Your change requests were not recorded in ${periodName()}. ${startText('change')}`))
+        else {
+            box.append(report.changed + report.clean ? MetricsChart.pie({name: 'Tasks that you reviewed by hand', slices: [
+                {label: 'Needed a change', value: report.changed, tone: 'second'},
+                {label: 'No change needed', value: report.clean, tone: 'third'},
+            ]}) : empty(`You reviewed no closed task by hand in ${periodName()}.`))
+        }
+        return box
+    }
+
+    // It shows numbers of other tabs, so it has no report of its own.
+    function summaryTab() {
+        const {weeks, reports} = page.payload
+        const before = weeks[weeks.indexOf(page.period) - 1]
+        const {merge, reviews} = reports[page.period]
+        const title = 'Task sizes, the week before'
+        let previous
+        if (before) previous = sizesCard(title, before)
+        else {
+            previous = card(title)
+            previous.append(empty(page.period === ALL ? 'Choose one week to compare it with the week before.' : 'There is no earlier week.'))
+        }
+        return [sizesCard(page.period === ALL ? 'Task sizes' : 'Task sizes, this week', page.period), previous, autoMergeCard(merge), handReviewCard(reviews)]
+    }
+
     function trendCard() {
         const {trend, weeks} = page.payload
         const box = card('Tasks and errors per week', {wide: true, note: 'Each point is one week, with the date of its Monday. Click a week to show it on the whole page.'})
@@ -192,16 +247,10 @@ const MetricsPage = (() => {
     }
 
     function mergeTab(report) {
-        const chart = card('PRs marked for auto-merge', {note: 'The tripwire stops a tiny or small PR that needs your review, for example because it adds a package.'})
+        const chart = autoMergeCard(report)
         const stopped = card('PRs that the tripwire stopped', {wide: true})
-        const total = report.merged + report.stopped
-        if (!report.recorded) {
-            for (const box of [chart, stopped]) box.append(empty(`Merge decisions were not recorded in ${periodName()}. ${startText('gate')}`))
-        } else {
-            chart.append(total ? MetricsChart.pie({name: 'PRs marked for auto-merge', slices: [
-                {label: 'Merged automatically', value: report.merged, tone: 'main'},
-                {label: 'Stopped by the tripwire', value: report.stopped, tone: 'second'},
-            ]}) : empty(`No PR was marked for auto-merge in ${periodName()}.`))
+        if (!report.recorded) stopped.append(empty(`Merge decisions were not recorded in ${periodName()}. ${startText('gate')}`))
+        else {
             stopped.append(report.list.length
                 ? tableOf(['PR', 'What it is', 'Why it was stopped'], report.list.map(pr => [prCell(pr), titleCell(pr), pr.reason]))
                 : empty(`The tripwire stopped no PR in ${periodName()}.`))
@@ -289,7 +338,7 @@ const MetricsPage = (() => {
     }
 
     const TABS = [
-        ['errors', 'Errors', errorsTab], ['merge', 'Auto-merge', mergeTab], ['reviews', 'Reviews', reviewsTab],
+        ['summary', 'Summary', summaryTab], ['errors', 'Errors', errorsTab], ['merge', 'Auto-merge', mergeTab], ['reviews', 'Reviews', reviewsTab],
         ['cost', 'Time and cost', costTab], ['retro', 'Retro', retroTab],
     ]
 
@@ -412,7 +461,7 @@ const MetricsPage = (() => {
             parts.body.replaceChildren(node('p', 'metricsEmpty', page.failure ? 'No metrics to show.' : 'Loading metrics…'))
             return
         }
-        const report = page.payload.reports[page.period][page.tab]
+        const report = page.payload.reports[page.period][page.tab] || {}
         const draw = TABS.find(([name]) => name === page.tab)[2]
         parts.body.replaceChildren(...(report.failed ? [node('p', 'metricsEmpty', report.failed)] : draw(report)))
     }

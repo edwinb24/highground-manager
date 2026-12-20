@@ -163,7 +163,7 @@ To stop it, close the minimized "Highground Manager server" window (or press Ctr
 | Filters | Search plus project, repo, work-type and size filters, shared by all three views. The size filter also has **Not sized**, to find tasks that still need a size. |
 
 | Sidebar | Hidden by default. Open it with the menu button. **Task Dashboard** opens the three task pages (Backlog, Dashboard, Done Archive); **Metrics** sits under it. |
-| Metrics | Five tabs for one week, or for all weeks: **Errors**, **Auto-merge**, **Reviews**, **Time and cost** and **Retro** (see [Metrics](#metrics)). The page refreshes when it opens and every 5 minutes while it stays open. |
+| Metrics | Six tabs for one week, or for all weeks: **Summary**, **Errors**, **Auto-merge**, **Reviews**, **Time and cost** and **Retro** (see [Metrics](#metrics)). The page refreshes when it opens and every 5 minutes while it stays open. |
 
 Click any task to open it. It opens read-only: the pencil at the top right makes the fields editable and shows **Save** and **Delete**. A click on the background closes the task, and asks first when there are unsaved changes.
 
@@ -175,6 +175,7 @@ The page opens on the latest week that has data. Weeks start on Monday, in the t
 
 | Tab | What it shows |
 |---|---|
+| Summary | The sizes of the closed tasks, this week and the week before, the pull requests marked for auto-merge, and the tasks that you reviewed by hand with how many needed a change |
 | Errors | Errors per commit (the week, the week before, and the average of all weeks), tasks and errors per week, a list with the most frequent error first, errors by type, and errors and commits per repo |
 | Auto-merge | How many pull requests that were marked for auto-merge merged without you, the ones that were stopped and why, and the percentages per repo |
 | Reviews | The tasks for which you requested a change, each of those pull requests with the reason and the type of mistake, and the review loops until a pull request passed |

@@ -1,7 +1,7 @@
 'use strict'
 
 // Charts for the Metrics page: lines over weeks, columns and a pie. They return DOM nodes and know nothing about the data's meaning.
-// Text from the logs goes in with textContent only. `tone` picks the colour: main, second or third (metrics.css).
+// Text from the logs goes in with textContent only. `tone` picks the colour: main, second, third, or the size of a task (metrics.css).
 const MetricsChart = (() => {
     const SVG = 'http://www.w3.org/2000/svg'
     const MAX_STEPS = 4
