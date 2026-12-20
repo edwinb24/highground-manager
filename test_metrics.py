@@ -169,6 +169,60 @@ class CostAndRetroTests(unittest.TestCase):
         self.assertEqual(len(report("all", "retro", events=events, issues=[issue("a", 8)])["list"]), 2)
 
 
+class OverviewTests(unittest.TestCase):
+    def text(self, week=THIS, **over):
+        return report(week, "overview", **over)["text"]
+
+    def test_compares_the_week_with_the_week_before(self):
+        text = self.text(
+            github={"r1": {"commits": [ts(1)] * 10 + [ts(8)] * 10}}, tasks=[task(1), task(2, size="large"), task(3), task(4, 8)],
+            issues=[issue("No label.", pattern="label"), issue("No label here", pattern="label", why="x"), issue("b", 8)],
+            events=[event("gate", 1, marked="auto", decision="stop"), event("gate", 2, marked="auto", decision="pass"),
+                    event("gate", 4, days_ago=8, marked="auto", decision="pass")])
+        self.assertIn("3 tasks were closed, 2 more than the week before (1).", text)
+        self.assertIn("There were 2 errors in 10 commits, or 0.20 per commit, up from 0.10.", text)
+        self.assertIn("The most frequent one occurred 2 times: No label here.", text)
+        self.assertIn("The tripwire stopped 1 of 2 PRs marked for auto-merge (50%, up from 0%).", text)
+        self.assertIn("Small tasks were 67% of the total, down from 100%.", text)
+
+    def test_a_long_title_is_shortened(self):
+        text = self.text(issues=[issue("word " * 60)])
+        self.assertIn("The most important one: word word", text)
+        self.assertIn("word… ", text)
+        self.assertLess(len(text), 400)
+
+    def test_a_quiet_week(self):
+        text = self.text(LAST, tasks=[task(1, 15)])
+        self.assertEqual(text, "No tasks were closed, 1 fewer than the week before (1). There were no errors and no commits, and the week before has no record of errors.")
+
+    def test_only_the_running_week_says_that_it_is_not_over(self):
+        tasks = [task(1), task(2, 8)]
+        self.assertIn("not over yet", self.text(tasks=tasks))
+        for week in (LAST, "all"):
+            self.assertNotIn("not over yet", self.text(week, tasks=tasks))
+
+    def test_the_first_week_and_all_weeks_compare_nothing(self):
+        for week in (LAST, "all"):
+            text = self.text(week, tasks=[task(1), task(2, 8)], issues=[issue("a", 8)])
+            for word in ("before", "up from", "down from"):
+                self.assertNotIn(word, text)
+
+    def test_names_only_the_three_results_that_changed_most(self):
+        runs = [{"kind": "run", "repo": "r1", "taskId": f"t{n}", "tokens": 1, "cost": cost, "at": ts(1)} for n, cost in ((1, 9.0), (2, 1.0))]
+        data = dict(tasks=[task(1, reviewer="human"), task(2, 8, reviewer="human")], events=[
+            *runs, event("change", 1, reason="x", category="bug"),
+            *(event("gate", n, days_ago=day, marked="auto", decision="pass") for n, day in ((1, 1), (2, 8)))])
+        text = self.text(**data)
+        self.assertIn("A task cost $9.00 on average, up from $1.00 (1 of 1 measured).", text)
+        self.assertIn("You asked for changes in 1 of 1 task that you reviewed (100%, up from 0%).", text)
+        self.assertIn("A PR needed 2.0 review loops on average, up from 1.0.", text)
+        self.assertNotIn("tripwire", text)
+
+    def test_a_failed_tab_does_not_stop_the_page(self):
+        with mock.patch.dict(metrics.TABS, {"cost": mock.Mock(side_effect=KeyError("boom")), "errors": mock.Mock(side_effect=KeyError("boom"))}):
+            self.assertIn("1 task was closed", self.text(tasks=[task(1)]))
+
+
 class ReportTests(unittest.TestCase):
     def test_opens_on_the_latest_week_with_data(self):
         out = report(tasks=[task(1, 8)])

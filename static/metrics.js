@@ -153,7 +153,9 @@ const MetricsPage = (() => {
     function summaryTab() {
         const {weeks, reports} = page.payload
         const before = weeks[weeks.indexOf(page.period) - 1]
-        const {merge, reviews} = reports[page.period]
+        const {merge, reviews, overview} = reports[page.period]
+        const text = card(page.period === ALL ? 'All weeks in short' : 'The week in short', {wide: true, note: page.period === ALL ? '' : weekName(page.period)})
+        text.append(node('p', 'metricsOverview', overview.text || overview.failed))
         const title = 'Task sizes, the week before'
         let previous
         if (before) previous = sizesCard(title, before)
@@ -161,7 +163,7 @@ const MetricsPage = (() => {
             previous = card(title)
             previous.append(empty(page.period === ALL ? 'Choose one week to compare it with the week before.' : 'There is no earlier week.'))
         }
-        return [sizesCard(page.period === ALL ? 'Task sizes' : 'Task sizes, this week', page.period), previous, autoMergeCard(merge), handReviewCard(reviews)]
+        return [text, sizesCard(page.period === ALL ? 'Task sizes' : 'Task sizes, this week', page.period), previous, autoMergeCard(merge), handReviewCard(reviews)]
     }
 
     function trendCard() {

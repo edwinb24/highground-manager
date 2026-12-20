@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import sys
+import textwrap
 import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -713,6 +714,106 @@ def retro_tab(data: dict, weeks: set) -> dict:
 TABS = {"errors": errors_tab, "merge": merge_tab, "reviews": reviews_tab, "cost": cost_tab, "retro": retro_tab}
 
 
+# ---- the paragraph on top of the page -------------------------------------------
+def percent(value: float) -> str:
+    return f"{100 * value:.0f}%"
+
+
+def moved(now: float, before: float | None, show) -> str:
+    """", up from 45%": how a number moved. Nothing when there is no number before it."""
+    if before is None:
+        return ""
+    if show(now) == show(before):
+        return ", the same as the week before"
+    return f", {'up' if now > before else 'down'} from {show(before)}"
+
+
+def counted(number: int, one: str) -> str:
+    return f"{number or 'no'} {one}{'' if number == 1 else 's'}"
+
+
+def task_sentence(tasks: int, before: int | None) -> str:
+    text = f"{counted(tasks, 'task').capitalize()} {'was' if tasks == 1 else 'were'} closed"
+    if before is None:
+        return f"{text}."
+    if tasks == before:
+        return f"{text}, the same as the week before."
+    return f"{text}, {abs(tasks - before)} {'more' if tasks > before else 'fewer'} than the week before ({before})."
+
+
+def error_sentences(tab: dict, before: dict | None) -> list[str]:
+    if not tab.get("recorded"):
+        return ["Errors were not recorded."]
+    errors = tab["errors"]
+    text = f"There {'was' if errors == 1 else 'were'} {counted(errors, 'error')} {'in' if tab['commits'] else 'and'} {counted(tab['commits'], 'commit')}"
+    if tab["perCommit"]:
+        text += f", or {tab['perCommit']:.2f} per commit"
+    if before is not None:
+        if not before.get("recorded"):
+            text += ", and the week before has no record of errors"
+        elif tab["perCommit"] is not None and before["perCommit"] is not None:
+            text += moved(tab["perCommit"], before["perCommit"], lambda value: f"{value:.2f}" if value else "0")
+        else:
+            text += f", compared with {counted(before['errors'], 'error')} the week before"
+    out = [f"{text}."]
+    if errors:
+        top = tab["list"][0]
+        title = textwrap.shorten(top["title"], 120, placeholder="…").rstrip(".")
+        title += "" if title.endswith("…") else "."
+        out.append(f"The most frequent one occurred {top['count']} times: {title}" if top["count"] > 1 else f"The most important one: {title}")
+    return out
+
+
+def other_sentences(report: dict, before: dict) -> list[tuple[float, str]]:
+    """(how much it changed, sentence) for each other result that has data. Without a number to compare, the change is 0."""
+    out = []
+
+    def add(now, earlier, text, show, relative=False):
+        change = 0.0 if earlier is None else abs(now - earlier) / (earlier if relative and earlier else 1)
+        out.append((change, text.format(show(now), moved(now, earlier, show))))
+
+    def share(tab, part, *whole):
+        total = sum(tab.get(key) or 0 for key in whole)
+        return tab[part] / total if tab.get("recorded") and total else None
+
+    merge, reviews, cost = report["merge"], report["reviews"], report["cost"]
+    stopped = share(merge, "stopped", "merged", "stopped")
+    if stopped is not None:
+        add(stopped, share(before.get("merge", {}), "stopped", "merged", "stopped"),
+            f"The tripwire stopped {merge['stopped']} of {counted(merge['merged'] + merge['stopped'], 'PR')} marked for auto-merge ({{}}{{}}).", percent)
+    changed = share(reviews, "changed", "changed", "clean")
+    if changed is not None:
+        add(changed, share(before.get("reviews", {}), "changed", "changed", "clean"),
+            f"You asked for changes in {reviews['changed']} of {counted(reviews['changed'] + reviews['clean'], 'task')} that you reviewed ({{}}{{}}).", percent)
+    loops = reviews.get("loops", {}).get("average")
+    if loops:
+        add(loops, before.get("reviews", {}).get("loops", {}).get("average"), "A PR needed {} review loops on average{}.", lambda value: f"{value:.1f}", True)
+
+    def average_cost(tab):
+        return sum(row["cost"] for row in tab["list"]) / tab["measured"] if tab.get("measured") else None
+
+    if average_cost(cost) is not None:
+        add(average_cost(cost), average_cost(before.get("cost", {})),
+            f"A task cost {{}} on average{{}} ({cost['measured']} of {cost['closed']} measured).", lambda value: f"${value:.2f}", True)
+
+    def sizes(tab):
+        return {size["label"]: size["closed"] / tab["closed"] for size in tab["sizes"]} if tab.get("closed") else {}
+
+    now, earlier = sizes(cost), sizes(before.get("cost", {}))
+    if now:
+        label = max(now, key=lambda name: abs(now[name] - earlier.get(name, 0)) if earlier else now[name])
+        name = "Tasks without a size" if label == "Not sized" else f"{label} tasks"
+        add(now[label], earlier.get(label, 0) if earlier else None, f"{name} were {{}} of the total{{}}.", percent)
+    return out
+
+
+def overview(report: dict, before: dict | None, tasks: int, tasks_before: int | None, running: bool) -> str:
+    """The most important results of a period in a few sentences: tasks, errors, and the three others that changed most."""
+    others = sorted(other_sentences(report, before or {}), key=lambda item: -item[0])[:3]
+    parts = [task_sentence(tasks, tasks_before), *error_sentences(report["errors"], before and before["errors"]), *(text for _, text in others)]
+    return " ".join([*parts, *(["This week is not over yet."] if running else [])])
+
+
 def report_for(data: dict, weeks: set) -> dict:
     """Every tab of one period. A tab that fails says so and leaves the others alone."""
     out = {}
@@ -722,6 +823,13 @@ def report_for(data: dict, weeks: set) -> dict:
         except Exception as err:  # noqa: BLE001 - one broken tab must not hide the others
             out[name] = {"failed": f"The calculation failed: {err}"}
     return out
+
+
+def safe_overview(*args) -> dict:
+    try:
+        return {"text": overview(*args)}
+    except Exception as err:  # noqa: BLE001 - the numbers below it must stay visible
+        return {"failed": f"The summary failed: {err}"}
 
 
 def week_range(ctx: dict, data: dict) -> list[dt.date]:
@@ -751,6 +859,12 @@ def compute_report(ctx: dict) -> dict:
     weeks = week_range(ctx, data)
     reports = {week.isoformat(): report_for(data, {week}) for week in weeks}
     reports["all"] = report_for(data, set(weeks))
+    totals = [len(in_weeks(closed, {week})) for week in weeks]
+    for index, week in enumerate(weeks):
+        before = reports[weeks[index - 1].isoformat()] if index else None
+        reports[week.isoformat()]["overview"] = safe_overview(
+            reports[week.isoformat()], before, totals[index], totals[index - 1] if index else None, week == weeks[-1])
+    reports["all"]["overview"] = safe_overview(reports["all"], None, sum(totals), None, False)
     trend = []
     for week in weeks:
         tab = reports[week.isoformat()]["errors"]

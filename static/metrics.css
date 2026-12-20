@@ -149,6 +149,7 @@
 .metricsCardTitle { margin: 0 0 6px; font: 700 24px/1.25 var(--font); }
 .metricsCardNote { margin: 8px 0 12px; color: var(--ink-soft); font-size: 17px; line-height: 1.35; }
 .metricsCardEmpty { margin: 12px 0 0; color: var(--ink-soft); font-size: 19px; line-height: 1.4; }
+.metricsOverview { max-width: 75ch; margin: 0; font-size: 21px; line-height: 1.5; }
 .metricsBigNumber { margin: 0; font: 700 64px/1.1 var(--font); }
 
 .metricsTiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; }
