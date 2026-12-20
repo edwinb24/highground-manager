@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Highground Manager</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path d='M3 27 L16 5 L29 27 Z' fill='%23ff7a1a'/></svg>">
+    <link rel="stylesheet" href="styles.css">
+    <link rel="stylesheet" href="metrics.css">
+</head>
+<body>
+    <button type="button" class="sidebarToggle" id="sidebar-toggle" aria-label="Navigation menu" aria-expanded="false" aria-controls="sidebar">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 6h18M3 12h18M3 18h18"></path></svg>
+    </button>
+    <div class="sidebarBackdrop" id="sidebar-backdrop" hidden></div>
+    <nav class="sidebar" id="sidebar" aria-label="Main menu" hidden>
+        <ul class="sidebarList">
+            <li>
+                <a class="sidebarLink" id="sidebar-board" href="#backlog">Task Dashboard</a>
+                <ul class="sidebarSubList">
+                    <li><a class="sidebarSubLink" href="#backlog" data-view="backlog">Backlog</a></li>
+                    <li><a class="sidebarSubLink" href="#dashboard" data-view="dashboard">Dashboard</a></li>
+                    <li><a class="sidebarSubLink" href="#archive" data-view="archive">Done Archive</a></li>
+                </ul>
+            </li>
+            <li><a class="sidebarLink" id="sidebar-metrics" href="#metrics" data-view="metrics">Metrics</a></li>
+        </ul>
+    </nav>
+
+    <header class="topbar">
+        <a class="brand" href="#backlog">
+            <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 27 L16 5 L29 27 Z"></path></svg>
+            <span>Highground</span>
+        </a>
+        <nav class="views" aria-label="Views">
+            <a href="#backlog" data-view="backlog">Backlog</a>
+            <a href="#dashboard" data-view="dashboard">Dashboard</a>
+            <a href="#archive" data-view="archive">Done Archive</a>
+        </nav>
+        <button class="button primary" id="new-task">+ New task</button>
+    </header>
+
+    <main>
+        <section class="page-head">
+            <p class="eyebrow" id="view-eyebrow">Planning</p>
+            <h1 id="view-title">Backlog</h1>
+        </section>
+
+        <section class="filters" aria-label="Filters">
+            <input type="search" id="filter-text" placeholder="Search tasks">
+            <select id="filter-project" aria-label="Project"></select>
+            <select id="filter-repo" aria-label="Repo"></select>
+            <select id="filter-type" aria-label="Work type"></select>
+            <select id="filter-size" aria-label="Size">
+                <option value="">All sizes</option>
+                <option value="tiny">Tiny</option>
+                <option value="small">Small</option>
+                <option value="medium">Medium</option>
+                <option value="large">Large</option>
+                <option value="none">Not sized</option>
+            </select>
+            <button class="link-button" id="clear-filters" hidden>Clear filters</button>
+        </section>
+
+        <section id="view-backlog" class="view"></section>
+        <section id="view-dashboard" class="view board"></section>
+        <section id="view-archive" class="view"></section>
+        <section id="view-metrics" class="view" hidden></section>
+    </main>
+
+    <dialog id="task-dialog">
+        <form id="task-form" method="dialog">
+            <header class="dialog-head">
+                <h2 id="dialog-title" tabindex="-1">New Task</h2>
+                <div class="dialogHeadActions">
+                    <button type="button" class="icon-button" id="edit-task" title="Edit" aria-label="Edit task" hidden>
+                        <svg class="dialogHeadActionsIcon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 17.25V21h3.75L17.8 9.94l-3.74-3.75L3 17.25zM20.7 7.04a1 1 0 0 0 0-1.41l-2.33-2.34a1 1 0 0 0-1.42 0l-1.83 1.83 3.75 3.75 1.83-1.83z"></path></svg>
+                    </button>
+                    <button type="button" class="icon-button" data-close aria-label="Close">&times;</button>
+                </div>
+            </header>
+
+            <div class="taskFormColumns">
+                <div class="taskFormColumn">
+                    <label id="task-title-field">Title
+                        <input name="title" required autocomplete="off" placeholder="What needs to be done">
+                    </label>
+                    <label>Description
+                        <textarea name="description" rows="3" placeholder="As a ..., I want ... so that ..."></textarea>
+                    </label>
+                    <label>Success Criteria
+                        <textarea name="successCriteria" rows="3" placeholder="One testable criterion per line. Small, medium and large tasks turn each line into a checklist item."></textarea>
+                    </label>
+                    <div class="criteria-checklist" id="criteria-checklist" role="group" aria-label="Success criteria checklist" hidden></div>
+                    <label>Tests
+                        <textarea name="tests" rows="3" placeholder="Tests added or updated for this task, one per line"></textarea>
+                    </label>
+                </div>
+
+                <div class="taskFormColumn">
+                    <div class="row">
+                        <label>Project
+                            <input name="project" list="project-options" autocomplete="off" placeholder="Choose or type a new one">
+                        </label>
+                        <label>Repo
+                            <input name="repo" list="repo-options" autocomplete="off" placeholder="Choose or type a new one">
+                        </label>
+                    </div>
+
+                    <fieldset>
+                        <legend>Size</legend>
+                        <div class="size-picker">
+                            <label><input type="radio" name="size" value="" checked> Not set</label>
+                            <label class="size-tiny"><input type="radio" name="size" value="tiny"> Tiny</label>
+                            <label class="size-small"><input type="radio" name="size" value="small"> Small</label>
+                            <label class="size-medium"><input type="radio" name="size" value="medium"> Medium</label>
+                            <label class="size-large"><input type="radio" name="size" value="large"> Large</label>
+                        </div>
+                    </fieldset>
+
+                    <fieldset>
+                        <legend>Reviewed By</legend>
+                        <div class="size-picker">
+                            <label title="Human"><input type="radio" name="reviewedBy" value="human" aria-label="Human"> 🧑</label>
+                            <label title="Robot"><input type="radio" name="reviewedBy" value="robot" aria-label="Robot"> 🤖</label>
+                        </div>
+                    </fieldset>
+
+                    <fieldset>
+                        <legend>Work Type</legend>
+                        <div class="chip-picker" id="type-picker"></div>
+                        <div class="add-type" id="add-type-row">
+                            <input id="new-type" placeholder="Add a work type" autocomplete="off">
+                            <button type="button" class="button ghost" id="add-type">Add</button>
+                        </div>
+                    </fieldset>
+
+                    <fieldset>
+                        <legend>Blocked By</legend>
+                        <ul class="taskFormBlockers" id="blocker-list"></ul>
+                        <p class="taskFormBlockersEmpty" id="blockers-empty">No blockers</p>
+                        <select class="taskFormBlockersAdd" id="add-blocker" aria-label="Add a blocker"></select>
+                        <p class="taskFormBlockersHistory" id="blockers-history" hidden></p>
+                    </fieldset>
+
+                    <fieldset id="blocks-field" hidden>
+                        <legend>Blocks</legend>
+                        <ul class="taskFormBlockers" id="blocks-list"></ul>
+                    </fieldset>
+
+                    <div class="row">
+                        <label>Status
+                            <select name="status">
+                                <option value="backlog">Backlog</option>
+                                <option value="todo">To Do</option>
+                                <option value="development">In Development (In Progress)</option>
+                                <option value="review">Reviewing (In Review)</option>
+                                <option value="done">Done</option>
+                                <option value="archived">Done Archive</option>
+                            </select>
+                        </label>
+                        <div>
+                            <label>PR Link
+                                <input name="prLink" type="url" autocomplete="off" placeholder="https://github.com/...">
+                            </label>
+                            <div class="taskFormPrLink" id="task-pr-link"></div>
+                        </div>
+                    </div>
+                    <div class="task-link" id="task-link" hidden>
+                        <span>Task Link</span>
+                        <code id="task-link-url"></code>
+                        <button type="button" class="button ghost small" id="copy-task-link">Copy</button>
+                    </div>
+                </div>
+            </div>
+
+            <footer class="dialog-foot" id="dialog-foot">
+                <button type="button" class="button danger" id="delete-task" hidden>Delete</button>
+                <span class="spacer"></span>
+                <button type="button" class="button ghost" data-close>Cancel</button>
+                <button type="submit" class="button primary">Save</button>
+            </footer>
+        </form>
+    </dialog>
+
+    <datalist id="project-options"></datalist>
+    <datalist id="repo-options"></datalist>
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+    <script src="charts.js"></script>
+    <script src="metrics.js"></script>
+    <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,7 @@
+# The board, logs and metrics: private, and written by the app
+data/
+*.json
+*.jsonl
+
+__pycache__/
+*.pyc
