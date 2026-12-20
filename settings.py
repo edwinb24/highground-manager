@@ -14,17 +14,13 @@ DEFAULTS = {
     "owner": "",
     "repos": [],
     "repoColors": {},
-    "accountNames": {},
     "modelAccount": "",
     "mainBranch": "main",
     "releaseBranch": "",
-    "releaseBranchSince": "",
     "checksWorkflow": "",
-    "sensitivePaths": [],
     "reviewerBySize": {"tiny": "human", "small": "human", "medium": "human", "large": "human"},
     "checklistSizes": ["small", "medium", "large"],
-    "mergeRulesSince": "",
-    "humanReviewSince": "",
+    "recordedFrom": {},
     "reviewsDir": "",
 }
 
@@ -48,8 +44,10 @@ def load(path: Path | None = None) -> dict:
             warn(f"unknown key {key!r} in {path}")
         elif type(value) is not type(DEFAULTS[key]):
             warn(f"{key!r} in {path} must be a {type(DEFAULTS[key]).__name__}")
-        elif key.endswith("Since") and value and since(value) is None:
-            warn(f"{key!r} in {path} must be a date such as 2026-01-31")
+        elif key == "recordedFrom":
+            out[key] = {kind: day for kind, day in value.items() if is_date(day)}
+            if len(out[key]) < len(value):
+                warn(f"{key!r} in {path} needs dates such as 2026-01-31")
         elif key == "reviewerBySize":
             out[key].update({s: r for s, r in value.items() if s in out[key] and r in ("human", "robot")})
         else:
@@ -57,13 +55,11 @@ def load(path: Path | None = None) -> dict:
     return out
 
 
-def since(text: str) -> dt.datetime | None:
-    """A date or time from the settings, in UTC when it names no zone. None when it is empty or wrong."""
+def is_date(text) -> bool:
     try:
-        moment = dt.datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    return moment if moment.tzinfo else moment.replace(tzinfo=dt.timezone.utc)
+        return bool(dt.date.fromisoformat(text))
+    except (TypeError, ValueError):
+        return False
 
 
 def warn(text: str) -> None:

@@ -1,16 +1,11 @@
 'use strict'
 
-// Charts for the Metrics page, drawn as HTML from the `chart` part of a metric (see metrics.py).
+// Charts for the Metrics page: lines over weeks, columns and a pie. They return DOM nodes and know nothing about the data's meaning.
+// Text from the logs goes in with textContent only. `tone` picks the colour: main, second or third (metrics.css).
 const MetricsChart = (() => {
-    const SAFE_URL = /^https?:\/\//i
-    const MINUTE = 60
-    const HOUR = 3600
-    const DAY = 86400
-    const TIME_STEPS = [MINUTE, 5 * MINUTE, 15 * MINUTE, HOUR, 3 * HOUR, 6 * HOUR, 12 * HOUR, DAY, 2 * DAY, 5 * DAY, 10 * DAY, 30 * DAY]
-    const TIME_LOG_TICKS = [1, 10, MINUTE, 10 * MINUTE, HOUR, 6 * HOUR, DAY, 7 * DAY, 30 * DAY, 365 * DAY]
-    const LOG_RANGE = 30
-    const MAX_STEPS = 5
-    const DOT_LANES = [0, -7, 7]
+    const SVG = 'http://www.w3.org/2000/svg'
+    const MAX_STEPS = 4
+    const TURN = 2 * Math.PI
     const tooltip = {box: null}
 
     const node = (tag, className, text) => {
@@ -20,299 +15,238 @@ const MetricsChart = (() => {
         return created
     }
 
-    const trim = number => String(Number(number.toFixed(1)))
-
-    function format(value, unit) {
-        if (unit === 'seconds') {
-            if (value < MINUTE) return `${Math.round(value)} s`
-            if (value < HOUR) return `${Math.round(value / MINUTE)} min`
-            if (value < 2 * DAY && value !== DAY) return `${trim(value / HOUR)} h`
-            return `${trim(value / DAY)} d`
-        }
-        if (unit === 'tokens' && value >= 1e6) return `${trim(value / 1e6)}M`
-        if (unit === 'tokens' && value >= 1000) return `${trim(value / 1000)}k`
-        return trim(value)
+    const svgNode = (tag, attributes) => {
+        const created = document.createElementNS(SVG, tag)
+        for (const [name, value] of Object.entries(attributes)) created.setAttribute(name, value)
+        return created
     }
 
-    const formatDate = time => new Date(time).toLocaleDateString(undefined, {month: 'short', day: 'numeric'})
-
-    function linearScale(top, unit) {
-        let step
-        if (unit === 'seconds') {
-            step = TIME_STEPS.find(size => top / size <= MAX_STEPS) || Math.ceil(top / DAY / MAX_STEPS) * DAY
-        } else {
-            const power = 10 ** Math.floor(Math.log10(top / MAX_STEPS))
-            step = [1, 2, 5, 10].map(size => size * power).find(size => top / size <= MAX_STEPS)
-            if (unit === 'count') step = Math.max(1, Math.ceil(step))
-        }
-        const steps = Math.ceil(top / step)
-        return {
-            at: value => 100 * value / (steps * step),
-            ticks: Array.from({length: steps + 1}, (_, index) => index * step),
-            log: false,
-        }
+    // ---- tooltip ----
+    function hideTip() {
+        if (tooltip.box) tooltip.box.hidden = true
     }
 
-    function logScale(low, high, unit) {
-        const all = unit === 'seconds' ? TIME_LOG_TICKS : Array.from({length: 12}, (_, power) => 10 ** power)
-        const first = Math.max(0, all.findLastIndex(tick => tick <= low))
-        const found = all.findIndex(tick => tick >= high)
-        const ticks = all.slice(first, (found < 0 ? all.length - 1 : found) + 1)
-        const start = Math.log(ticks[0])
-        const width = Math.log(ticks[ticks.length - 1]) - start
-        return {
-            at: value => Math.min(100, 100 * (Math.log(Math.max(value, ticks[0])) - start) / width),
-            ticks,
-            log: true,
-        }
-    }
-
-    function dateScale(times, until) {
-        const start = Math.min(...times)
-        const width = Math.max(until - start, DAY * 1000)
-        return {at: time => 100 * (time - start) / width, ticks: [0, 1, 2, 3].map(index => start + width * index / 3), log: false}
-    }
-
-    function showTip(mark, value, label) {
+    // `lines` is a list of {value, label, tone}: the value first, then what it is.
+    function showTip(mark, title, lines) {
         if (!tooltip.box) {
             tooltip.box = node('div', 'metricsTip')
-            tooltip.box.append(node('strong', 'metricsTipValue'), node('span', 'metricsTipLabel'))
             document.body.append(tooltip.box)
         }
         const box = tooltip.box
-        box.firstChild.textContent = value
-        box.lastChild.textContent = label
+        box.replaceChildren(node('span', 'metricsTipTitle', title))
+        for (const {value, label, tone} of lines) {
+            const line = node('span', 'metricsTipLine')
+            if (tone) line.append(node('span', `metricsTipKey metricsTone-${tone}`))
+            line.append(node('strong', 'metricsTipValue', value), node('span', 'metricsTipLabel', label))
+            box.append(line)
+        }
         box.hidden = false
         const place = mark.getBoundingClientRect()
         const left = Math.min(window.innerWidth - box.offsetWidth - 8, Math.max(8, place.left + place.width / 2 - box.offsetWidth / 2))
         const above = place.top - box.offsetHeight - 8
         box.style.left = `${left}px`
-        box.style.top = `${above > 8 ? above : place.bottom + 8}px`
+        box.style.top = `${above > 8 ? above : Math.min(place.bottom + 8, window.innerHeight - box.offsetHeight - 8)}px`
     }
 
-    function hideTip() {
-        if (tooltip.box) tooltip.box.hidden = true
+    function addTip(mark, title, lines) {
+        mark.addEventListener('pointerenter', () => showTip(mark, title, lines))
+        mark.addEventListener('pointerleave', hideTip)
+        mark.addEventListener('focus', () => showTip(mark, title, lines))
+        mark.addEventListener('blur', hideTip)
     }
 
     window.addEventListener('scroll', hideTip, {passive: true})
     window.addEventListener('hashchange', hideTip)
 
-    function markNode(className, href, value, label) {
-        const linked = typeof href === 'string' && SAFE_URL.test(href)
-        const mark = node(linked ? 'a' : 'span', className)
-        if (linked) {
-            mark.href = href
-            mark.target = '_blank'
-            mark.rel = 'noopener noreferrer'
-            mark.setAttribute('aria-label', `${label}: ${value}`)
-        }
-        mark.addEventListener('pointerenter', () => showTip(mark, value, label))
-        mark.addEventListener('pointerleave', hideTip)
-        mark.addEventListener('focus', () => showTip(mark, value, label))
-        mark.addEventListener('blur', hideTip)
-        return mark
+    // ---- parts that charts share ----
+    // Round steps from 0 to at least `top`. `whole` keeps counts free of half steps.
+    function scaleTo(top, whole) {
+        const wanted = Math.max(top, whole ? 1 : 0.01) / MAX_STEPS
+        const power = 10 ** Math.floor(Math.log10(wanted))
+        const found = [1, 2, 5, 10].map(size => size * power).find(size => size >= wanted * 0.999)
+        const step = whole ? Math.max(1, Math.ceil(found)) : found
+        const steps = Math.max(1, Math.ceil(top / step - 0.001))
+        return {at: value => 100 * value / (steps * step), ticks: Array.from({length: steps + 1}, (_, index) => index * step)}
     }
 
-    const seriesAt = (chart, index) => (chart.series || [])[index] || {label: '', tone: 'main'}
-    // Too few items: the main colour turns grey, so the chart doesn't look conclusive.
-    const toneClass = (chart, tone) => `metricsTone-${chart.few && tone === 'main' ? 'few' : tone}`
-    const totalOf = row => (row.parts || []).reduce((sum, part) => sum + part.value, 0)
-
-    function dotNode(chart, {left, tone, href, value, label, lane = 0}) {
-        const mark = markNode('metricsDot', href, value, label)
-        mark.style.left = `${left}%`
-        mark.style.top = `calc(50% + ${lane}px)`
-        mark.append(node('span', `metricsDotMark metricsDotMark-${tone} ${toneClass(chart, tone)}`))
-        return mark
-    }
-
-    function scaleFor(chart) {
-        const points = chart.rows.flatMap(row => row.points || [])
-        if (chart.type === 'timeline') {
-            return points.length ? dateScale(points.map(point => Date.parse(point.at)), Date.parse(chart.until)) : null
-        }
-        let values = points.map(point => point.value)
-        if (chart.type === 'bars') values = chart.rows.filter(row => row.parts).map(totalOf)
-        if (chart.type === 'dumbbell') values = chart.rows.flatMap(row => [row.before, row.after]).filter(Number.isFinite)
-        if (!values.length) return null
-        if (chart.share) return {at: value => value, ticks: [0, 25, 50, 75, 100], log: false}
-        if (chart.line) values.push(chart.line.value)
-        const high = Math.max(...values)
-        if (!high) return linearScale(1, chart.unit)
-        const low = Math.min(...values.filter(value => value > 0))
-        return chart.type === 'dots' && high / low > LOG_RANGE ? logScale(low, high, chart.unit) : linearScale(high, chart.unit)
-    }
-
-    function fillBars(chart, row, scale, track) {
-        const bar = node('span', 'metricsBar')
-        bar.style.width = `${chart.share ? 100 : scale.at(totalOf(row))}%`
-        for (const part of row.parts || []) {
-            if (!part.value) continue
-            const name = [row.label, seriesAt(chart, part.series).label, part.tip].filter(Boolean).join(', ')
-            const tone = toneClass(chart, seriesAt(chart, part.series).tone)
-            const mark = markNode(`metricsBarPart ${tone}`, row.href, format(part.value, chart.unit), name)
-            mark.style.flexGrow = part.value
-            bar.append(mark)
-        }
-        track.append(bar)
-    }
-
-    function fillDots(chart, row, scale, track) {
-        if (Number.isFinite(row.median)) {
-            const tick = markNode('metricsMedian', null, format(row.median, chart.unit), `${row.label}: median`)
-            tick.style.left = `${scale.at(row.median)}%`
-            track.append(tick)
-        }
-        const sorted = [...(row.points || [])].sort((first, second) => first.value - second.value)
-        sorted.forEach((point, index) => track.append(dotNode(chart, {
-            left: scale.at(point.value),
-            tone: 'main',
-            href: point.href,
-            value: format(point.value, chart.unit),
-            label: point.tip || row.label,
-            lane: sorted.length > 2 ? DOT_LANES[index % DOT_LANES.length] : 0,
-        })))
-    }
-
-    function fillTimeline(chart, row, scale, track) {
-        // Vertical offsets keep same-day runs apart. Later series (failures) go on top.
-        const lanes = new Map([...(row.points || [])].sort((first, second) => Date.parse(first.at) - Date.parse(second.at))
-            .map((point, index) => [point, DOT_LANES[index % DOT_LANES.length]]))
-        const ordered = [...lanes.keys()].sort((first, second) => first.series - second.series)
-        for (const point of ordered) {
-            track.append(dotNode(chart, {
-                left: scale.at(Date.parse(point.at)),
-                tone: seriesAt(chart, point.series).tone,
-                href: point.href,
-                value: formatDate(point.at),
-                label: point.tip,
-                lane: lanes.get(point),
-            }))
-        }
-    }
-
-    function fillDumbbell(chart, row, scale, track) {
-        const ends = [row.before, row.after]
-        if (ends.every(Number.isFinite)) {
-            const link = node('span', 'metricsDumbbellLink')
-            link.style.left = `${scale.at(Math.min(...ends))}%`
-            link.style.width = `${scale.at(Math.max(...ends)) - scale.at(Math.min(...ends))}%`
-            track.append(link)
-        }
-        ends.forEach((value, index) => {
-            if (!Number.isFinite(value)) return
-            const {label, tone} = seriesAt(chart, index)
-            track.append(dotNode(chart, {left: scale.at(value), tone, value: format(value, chart.unit), label: `${row.label}: ${label}`}))
-        })
-    }
-
-    const FILL = {bars: fillBars, dots: fillDots, timeline: fillTimeline, dumbbell: fillDumbbell}
-
-    function noteFor(chart, row) {
-        if (row.note) return row.note
-        if (chart.type === 'bars' && row.parts) return format(totalOf(row), chart.unit)
-        if (chart.type === 'timeline' && row.points) {
-            return `${row.points.filter(point => point.series === 1).length} of ${row.points.length} failed`
-        }
-        return ''
-    }
-
-    function legendNode(chart) {
-        const entries = chart.series || []
-        const hasMedian = chart.rows.some(row => Number.isFinite(row.median))
-        if (entries.length < 2 && !hasMedian) return null
+    function legendNode(series, shape) {
         const legend = node('p', 'metricsLegend')
-        const add = (className, label) => {
+        for (const {label, tone} of series) {
             const item = node('span', 'metricsLegendItem')
-            item.append(node('span', className), document.createTextNode(label))
+            item.append(node('span', `metricsLegend${shape} metricsTone-${tone}`), document.createTextNode(label))
             legend.append(item)
         }
-        for (const {label, tone} of entries) {
-            const shape = chart.type === 'bars' ? 'metricsLegendSwatch' : `metricsDotMark metricsDotMark-${tone}`
-            add(`${shape} ${toneClass(chart, tone)}`, label)
-        }
-        if (hasMedian) add('metricsLegendMedian', 'Median')
         return legend
     }
 
-    function tickText(chart, tick) {
-        if (chart.share) return `${tick}%`
-        return chart.type === 'timeline' ? formatDate(tick) : format(tick, chart.unit)
-    }
-
-    function axisNode(chart, scale) {
-        const axis = node('div', 'metricsAxis')
-        const last = scale.ticks.length - 1
-        scale.ticks.forEach((tick, index) => {
-            const edge = index === 0 ? ' metricsAxisTickFirst' : index === last ? ' metricsAxisTickLast' : ''
-            const label = node('span', `metricsAxisTick${edge}`, tickText(chart, tick))
-            label.style.left = `${scale.at(tick)}%`
-            axis.append(label)
+    function gridNodes(scale, format) {
+        return scale.ticks.flatMap(tick => {
+            const line = node('span', tick ? 'metricsGridLine' : 'metricsGridLine metricsGridLineBase')
+            line.style.bottom = `${scale.at(tick)}%`
+            const label = node('span', 'metricsGridLabel', format(tick))
+            label.style.bottom = `${scale.at(tick)}%`
+            return [line, label]
         })
-        return axis
     }
 
-    function lineNode(className, left) {
-        const line = node('span', className)
-        line.style.left = `${left}%`
-        return line
-    }
-
-    function draw(chart, metric) {
-        const figure = node('figure', 'metricsChart')
-        const scale = scaleFor(chart)
-        if (chart.question) figure.append(node('figcaption', 'metricsChartQuestion', chart.question))
-        const legend = legendNode(chart)
-        if (legend) figure.append(legend)
-        const plot = node('div', 'metricsPlot')
-        for (const row of chart.rows.length ? chart.rows : [{label: ''}]) {
-            const track = node('div', `metricsTrack metricsTrack-${chart.type}`)
-            if (scale) {
-                for (const tick of scale.ticks) track.append(lineNode('metricsGridLine', scale.at(tick)))
-                FILL[chart.type](chart, row, scale, track)
-                if (chart.line) track.append(lineNode('metricsThreshold', scale.at(chart.line.value)))
-            }
-            plot.append(node('span', 'metricsPlotLabel', row.label), track, node('span', 'metricsPlotNote', scale ? noteFor(chart, row) : ''))
+    // Every value as a table, so that nothing needs the mouse.
+    function table(headers, rows) {
+        const details = node('details', 'metricsData')
+        details.append(node('summary', 'metricsDataSummary', 'Show data'))
+        const scroller = node('div', 'metricsDataScroller')
+        const grid = node('table', 'metricsDataTable')
+        const head = node('tr')
+        headers.forEach((text, index) => {
+            const cell = node('th', index ? 'metricsDataHead metricsDataHeadNumber' : 'metricsDataHead', text)
+            cell.scope = 'col'
+            head.append(cell)
+        })
+        const top = node('thead')
+        top.append(head)
+        const body = node('tbody')
+        for (const values of rows) {
+            const line = node('tr')
+            values.forEach((value, index) => line.append(node('td', index ? 'metricsDataCell metricsDataCellNumber' : 'metricsDataCell', value)))
+            body.append(line)
         }
-        plot.append(scale ? axisNode(chart, scale) : node('div', 'metricsAxis'))
-        figure.append(plot)
-        const notes = []
-        if (metric.status === 'no_data') notes.push('Empty graph: it fills when the first data arrives.')
-        else if (!scale) notes.push('Nothing to draw now.')
-        if (chart.line && scale) notes.push(`The dark line marks ${chart.line.label}.`)
-        if (scale && scale.log) notes.push('The scale is logarithmic: each step is several times longer than the one before.')
-        if (chart.few) notes.push(`Grey: too few items to compare (n = ${metric.n}).`)
-        if (notes.length) figure.append(node('p', 'metricsChartNote', notes.join(' ')))
+        grid.append(top, body)
+        scroller.append(grid)
+        details.append(scroller)
+        return details
+    }
+
+    // ---- lines ----
+    // `bands` share the weeks but not the scale, so a small ratio isn't flattened by the counts:
+    // [{title, whole, format, series: [{label, tone, values: [number or null]}]}]. `onPick(index)` runs on a click.
+    // `ticks` are the short labels under the plot. Many weeks show only some of them, counted back from the last week.
+    function lines({labels, ticks, bands, selected, emptyText, onPick}) {
+        const figure = node('figure', 'metricsChart')
+        figure.append(legendNode(bands.flatMap(band => band.series), 'Line'))
+        const frame = node('div', 'metricsLines')
+        const at = index => 100 * (index + 0.5) / labels.length
+        const hover = node('div', 'metricsLinesHover')
+        for (const band of bands) {
+            const values = band.series.flatMap(series => series.values).filter(Number.isFinite)
+            const scale = scaleTo(Math.max(0, ...values), band.whole)
+            const plot = node('div', `metricsLinesPlot metricsLinesPlot-${band.height}`)
+            plot.append(...gridNodes(scale, band.format))
+            const drawing = svgNode('svg', {class: 'metricsLinesDrawing', viewBox: '0 0 100 100', preserveAspectRatio: 'none', 'aria-hidden': 'true'})
+            plot.append(drawing)
+            for (const series of band.series) {
+                let path = ''
+                series.values.forEach((value, index) => {
+                    if (!Number.isFinite(value)) return
+                    const joined = index > 0 && Number.isFinite(series.values[index - 1])
+                    path += `${joined ? 'L' : 'M'}${at(index)} ${100 - scale.at(value)}`
+                    const dot = node('span', `metricsLinesDot metricsTone-${series.tone}`)
+                    dot.style.left = `${at(index)}%`
+                    dot.style.bottom = `${scale.at(value)}%`
+                    plot.append(dot)
+                })
+                drawing.append(svgNode('path', {d: path, class: `metricsLinesPath metricsStroke-${series.tone}`}))
+            }
+            frame.append(node('p', 'metricsLinesTitle', band.title), plot)
+        }
+        const every = Math.ceil(labels.length / 13)
+        const everyNarrow = Math.ceil(labels.length / 5)
+        labels.forEach((label, index) => {
+            const column = node('button', `metricsLinesWeek${index === selected ? ' metricsLinesWeekSelected' : ''}`)
+            column.type = 'button'
+            const readout = bands.flatMap(band => band.series.map(series => ({
+                value: Number.isFinite(series.values[index]) ? band.format(series.values[index]) : emptyText, label: series.label, tone: series.tone,
+            })))
+            column.setAttribute('aria-label', `${label}: ${readout.map(line => `${line.label} ${line.value}`).join(', ')}. Show this week.`)
+            const back = labels.length - 1 - index
+            if (back % every === 0 || back % everyNarrow === 0) {
+                const only = back % everyNarrow ? ' metricsLinesWeekLabelWide' : back % every ? ' metricsLinesWeekLabelNarrow' : ''
+                column.append(node('span', `metricsLinesWeekLabel${only}`, ticks[index]))
+            }
+            column.addEventListener('click', () => onPick(index))
+            addTip(column, label, readout)
+            hover.append(column)
+        })
+        frame.append(hover)
+        figure.append(frame)
+        const all = bands.flatMap(band => band.series.map(series => ({...series, format: band.format})))
+        figure.append(table(['Week', ...all.map(series => series.label)],
+            labels.map((label, index) => [label, ...all.map(series => (Number.isFinite(series.values[index]) ? series.format(series.values[index]) : emptyText))])))
         return figure
     }
 
-    // Every mark as a table row, so that no value needs the mouse.
-    function table(chart) {
-        const cells = []
-        for (const row of chart.rows) {
-            for (const part of row.parts || []) cells.push([row.label, seriesAt(chart, part.series).label || part.tip, format(part.value, chart.unit)])
-            for (const point of row.points || []) {
-                cells.push(chart.type === 'timeline'
-                    ? [row.label, seriesAt(chart, point.series).label, formatDate(point.at)]
-                    : [row.label, point.tip, format(point.value, chart.unit)])
-            }
-            [row.before, row.after].forEach((value, index) => {
-                if (Number.isFinite(value)) cells.push([row.label, seriesAt(chart, index).label, format(value, chart.unit)])
+    // ---- columns ----
+    // groups: [{label, values: [number or null, one per series]}]
+    function columns({groups, series, format, whole, emptyText, firstHeader}) {
+        const figure = node('figure', 'metricsChart')
+        if (series.length > 1) figure.append(legendNode(series, 'Swatch'))
+        const values = groups.flatMap(group => group.values).filter(Number.isFinite)
+        const scale = scaleTo(Math.max(0, ...values), whole)
+        const plot = node('div', 'metricsColumns')
+        plot.append(...gridNodes(scale, format))
+        const names = node('div', 'metricsColumnsNames')
+        for (const group of groups) {
+            const slot = node('div', 'metricsColumnsGroup')
+            group.values.forEach((value, index) => {
+                const {label, tone} = series[index]
+                const known = Number.isFinite(value)
+                const text = known ? format(value) : emptyText
+                const column = node('div', 'metricsColumn')
+                column.tabIndex = 0
+                column.setAttribute('role', 'img')
+                column.setAttribute('aria-label', `${group.label}, ${label}: ${text}`)
+                column.append(node('span', known ? 'metricsColumnValue' : 'metricsColumnValue metricsColumnValueEmpty', text))
+                if (known) {
+                    const bar = node('span', `metricsColumnBar metricsTone-${tone}`)
+                    bar.style.height = `${scale.at(value)}%`
+                    column.append(bar)
+                }
+                addTip(column, group.label, [{value: text, label, tone}])
+                slot.append(column)
             })
+            plot.append(slot)
+            const name = node('span', 'metricsColumnsName')
+            // Repo names may break after "_", not in the middle of a word.
+            for (const piece of group.label.split(/(?<=_)/)) name.append(piece, node('wbr'))
+            names.append(name)
         }
-        if (!cells.length) return null
-        const scroller = node('div', 'metricsDataScroller')
-        const grid = node('table', 'metricsDataTable')
-        const body = node('tbody')
-        for (const values of cells) {
-            const line = node('tr')
-            values.forEach((value, index) => line.append(node('td', index === 2 ? 'metricsDataValue' : 'metricsDataCell', value)))
-            body.append(line)
-        }
-        grid.append(body)
-        scroller.append(grid)
-        return scroller
+        figure.append(plot, names, table([firstHeader, ...series.map(item => item.label)],
+            groups.map(group => [group.label, ...group.values.map(value => (Number.isFinite(value) ? format(value) : emptyText))])))
+        return figure
     }
 
-    return {draw, table}
+    // ---- pie ----
+    // slices: [{label, value, tone}]. The key next to the pie holds each count and share.
+    function pie({slices, name}) {
+        const total = slices.reduce((sum, slice) => sum + slice.value, 0)
+        const share = value => `${Math.round(100 * value / total)}%`
+        const figure = node('figure', 'metricsChart metricsPie')
+        const drawing = svgNode('svg', {class: 'metricsPieDrawing', viewBox: '-102 -102 204 204', role: 'group', 'aria-label': name})
+        let angle = -TURN / 4
+        for (const {label, value, tone} of slices) {
+            if (!value) continue
+            const end = angle + TURN * value / total
+            const point = turn => `${(100 * Math.cos(turn)).toFixed(3)} ${(100 * Math.sin(turn)).toFixed(3)}`
+            const slice = value === total
+                ? svgNode('circle', {r: 100})
+                : svgNode('path', {d: `M0 0L${point(angle)}A100 100 0 ${end - angle > TURN / 2 ? 1 : 0} 1 ${point(end)}Z`})
+            slice.setAttribute('class', `metricsPieSlice metricsFill-${tone}`)
+            slice.setAttribute('tabindex', '0')
+            slice.setAttribute('role', 'img')
+            slice.setAttribute('aria-label', `${label}: ${value}, ${share(value)}`)
+            addTip(slice, label, [{value: `${value}`, label: `of ${total} (${share(value)})`, tone}])
+            drawing.append(slice)
+            angle = end
+        }
+        const key = node('ul', 'metricsPieKey')
+        for (const {label, value, tone} of slices) {
+            const item = node('li', 'metricsPieKeyItem')
+            const words = node('span', 'metricsPieKeyText')
+            words.append(node('strong', 'metricsPieKeyValue', `${value} (${share(value)})`), node('span', 'metricsPieKeyLabel', label))
+            item.append(node('span', `metricsLegendSwatch metricsTone-${tone}`), words)
+            key.append(item)
+        }
+        figure.append(drawing, key)
+        return figure
+    }
+
+    return {node, lines, columns, pie, hideTip}
 })()

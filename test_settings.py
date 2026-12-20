@@ -35,7 +35,7 @@ class LoadTests(unittest.TestCase):
         self.assertEqual(settings.DEFAULTS["reviewerBySize"]["tiny"], "human")
 
     def test_a_bad_file_or_value_warns_and_keeps_the_default(self):
-        for text in ("{not json", "[1]", '{"repos": "a"}', '{"nope": 1}', '{"mergeRulesSince": "soon"}'):
+        for text in ("{not json", "[1]", '{"repos": "a"}', '{"nope": 1}', '{"recordedFrom": {"gate": "soon"}}'):
             with self.subTest(text=text):
                 out, warning = self.load(text)
                 self.assertEqual(out, settings.DEFAULTS)
@@ -48,26 +48,13 @@ class NewUserTests(unittest.TestCase):
 import json, pathlib, sys, metrics
 metrics.run_gh = lambda args: sys.exit("asked GitHub")
 out = metrics.build_metrics({"tasks": []}, pathlib.Path(sys.argv[1]))
-print(json.dumps([out["error"], [m["value"] for m in out["metrics"] if "failed" in m["detail"]], len(out["metrics"])]))
+print(json.dumps([out["error"], [tab for tab in out["reports"]["all"].values() if "failed" in tab], len(out["weeks"])]))
 """
         with tempfile.TemporaryDirectory() as folder:
             env = {**os.environ, "HIGHGROUND_SETTINGS": str(Path(folder) / "none.json"), "HIGHGROUND_REVIEWS_DIR": ""}
             done = subprocess.run([sys.executable, "-c", code, folder], cwd=HERE, env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(json.loads(done.stdout), [None, [], 20])
-
-    def test_releases_can_run_from_the_main_branch(self):
-        code = """
-import datetime as dt, metrics
-now = dt.datetime.now(dt.timezone.utc)
-run = {"status": "completed", "conclusion": "success", "createdAt": now.isoformat(), "headBranch": "main", "workflowName": "Deploy"}
-ctx = {"now": now, "windowDays": 90, "github": {"r": {"runs": [run, {**run, "headBranch": "task"}]}}}
-print(len(metrics.deploy_runs(ctx, "r")))
-"""
-        with tempfile.TemporaryDirectory() as folder:
-            env = {**os.environ, "HIGHGROUND_SETTINGS": str(Path(folder) / "none.json")}
-            done = subprocess.run([sys.executable, "-c", code], cwd=HERE, env=env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(done.stdout.strip(), "1", done.stderr)
+        self.assertEqual(json.loads(done.stdout), [None, [], 1])
 
 
 if __name__ == "__main__":

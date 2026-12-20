@@ -163,11 +163,29 @@ To stop it, close the minimized "Highground Manager server" window (or press Ctr
 | Filters | Search plus project, repo, work-type and size filters, shared by all three views. The size filter also has **Not sized**, to find tasks that still need a size. |
 
 | Sidebar | Hidden by default. Open it with the menu button. **Task Dashboard** opens the three task pages (Backlog, Dashboard, Done Archive); **Metrics** sits under it. |
-| Metrics | 20 metrics on delivery, quality, review and gate, and agents and cost. A metric without data shows a "No data yet" card that names the logging it needs. The page refreshes when it opens and every 5 minutes while it stays open. |
+| Metrics | Five tabs for one week, or for all weeks: **Errors**, **Auto-merge**, **Reviews**, **Time and cost** and **Retro** (see [Metrics](#metrics)). The page refreshes when it opens and every 5 minutes while it stays open. |
 
 Click any task to open it. It opens read-only: the pencil at the top right makes the fields editable and shows **Save** and **Delete**. A click on the background closes the task, and asks first when there are unsaved changes.
 
 The pages show task titles with a capital on each word. The stored title doesn't change, and repo names and words such as `next/font` or `main.tsx` stay as they are.
+
+## Metrics
+
+The page opens on the latest week that has data. Weeks start on Monday, in the time zone of the computer that runs the server. "Not recorded" means that nobody logged that kind of data yet, and 0 means that it was logged and nothing happened.
+
+| Tab | What it shows |
+|---|---|
+| Errors | Errors per commit (the week, the week before, and the average of all weeks), tasks and errors per week, a list with the most frequent error first, errors by type, and errors and commits per repo |
+| Auto-merge | How many pull requests that were marked for auto-merge merged without you, the ones that were stopped and why, and the percentages per repo |
+| Reviews | The tasks for which you requested a change, each of those pull requests with the reason and the type of mistake, and the review loops until a pull request passed |
+| Time and cost | The time that agents worked and the estimated cost, by task size and for each task |
+| Retro | The improvements that a retrospective suggested |
+
+- **An error** is a `blocker` or `must-fix` review finding, a failed test, a failed pull request check, a change that you requested, or a bug found after the merge. Suggestions and minor findings don't count.
+- **The list of errors** counts errors with the same `pattern` as one error that occurred several times. Errors that occurred equally often are in order of importance: live in production, found by you after the merge, found by you in the review, blocker, failed test or check, must-fix.
+- **Commits** are the commits on the main branch without merge commits.
+- **A review loop:** a pull request that passes its first review has 1 loop, and each rejection adds 1.
+- **Cost** is an estimate: the tokens at the prices of the Claude API (`PRICES` in `collect.py`), not your bill. Only the collector logs it.
 
 ## Skills
 
@@ -214,7 +232,7 @@ The Metrics page also uses these files in `data/`. All are plain text, one JSON 
 |---|---|---|
 | `status-history.jsonl` | `server.py` | One line for every status change (create, move, automatic archive): `{at, taskId, from, to}`. `from` is `null` for a new task. If this write fails, the board save still succeeds. |
 | `dependency-history.jsonl` | `server.py` | One line for every change to a task's blockers: `{at, taskId, added, removed, blockedBy, reason}`. `blockedBy` is the full list after the change. `reason` is `create`, `edit` or `blocker deleted`. A save that sends the same list writes nothing. If this write fails, the board save still succeeds. |
-| `events.jsonl` | `POST /api/events` | Review, gate, run, escape and fix events (see "Event fields"). |
+| `events.jsonl` | `POST /api/events` | Review, gate, change, run, escape, retro and fix events (see "Event fields"). |
 | `issues-archive.jsonl` | `metrics.py` | A copy of the new lines from the weekly review's `issues.jsonl` and `batch.jsonl`, without duplicates. The folder is `reviewsDir` in the settings, or the environment variable `HIGHGROUND_REVIEWS_DIR`. Without one, nothing is copied. |
 | `metrics-cache.json` | `metrics.py` | GitHub data, cached for 5 minutes. |
 
@@ -240,19 +258,17 @@ Make sure to replace `<github_account>` with the account or organization that ow
 | `reviewerBySize` | `human` or `robot` for each size | `human` for every size |
 | `checklistSizes` | The sizes whose success criteria are a checklist | `small`, `medium`, `large` |
 | `mainBranch` | The branch that finished work goes into | `main` |
-| `releaseBranch` | The branch that deploys, when it isn't the main branch | Deploys run from the main branch, and the metrics about releases are empty |
+| `releaseBranch` | The branch that deploys, when it isn't the main branch. The collector never takes it for the branch of a task | Only the main branch is left out |
 | `checksWorkflow` | The name of the GitHub Actions workflow that checks pull requests | No data about checks |
-| `accountNames` | Names to show for GitHub accounts, such as `{"<github_account>": "You"}` | The account names |
-| `modelAccount` | The GitHub account that your agent merges with, for "Policy compliance" | No data |
-| `sensitivePaths` | Files that a person must review, such as `[".github/*"]` (`*` matches any text) | None |
-| `releaseBranchSince`, `mergeRulesSince`, `humanReviewSince` | The date from which the release branch, your merge rules, and the human review of sizes other than large count | From the start |
+| `modelAccount` | The GitHub account of your agent. Its "Request changes" reviews don't count as yours | Every such review counts as yours |
+| `recordedFrom` | The day from which each kind of data was logged, such as `{"review": "2026-12-02"}`. The kinds are `review`, `test`, `check`, `change`, `escape`, `gate` and `retro`. Weeks before it show "not recorded" | The day of the first record |
 | `reviewsDir` | A folder with `issues.jsonl` review logs to copy into the metrics | Nothing is copied |
 
 A wrong key or value gives a warning in the server window, and the default applies.
 
 ## GitHub login
 
-The Metrics page and the collector read pull requests, workflow runs and the difference between the main and the release branch with the `gh` CLI. They use the `gh` login of the account that runs the server. Without a login, the Metrics page says "gh is not logged in" and shows the last cached GitHub data.
+The Metrics page and the collector read pull requests, commits and failed workflow runs with the `gh` CLI. They use the `gh` login of the account that runs the server. Without a login, the Metrics page says "gh is not logged in" and shows the last cached GitHub data.
 
 Run `gh auth login` once in a terminal, then click **Refresh** on the Metrics page. A token with read access to your repos is enough; for public repos, a fine-grained token with **Public repositories (read-only)** and no permissions will do. A refresh is skipped while the cache is less than 60 seconds old.
 
@@ -260,7 +276,10 @@ Run `gh auth login` once in a terminal, then click **Refresh** on the Metrics pa
 
 Optional, and off until you set it up: schedule `python collect.py` every hour, for example with Task Scheduler or cron. It reads your Claude Code logs, works without the server, and needs `owner` and `repos` in the settings.
 
-- **Code** finds new agent logs in `~/.claude/projects`, counts tokens and active minutes, and checks each value against the log. It logs a `run` event only for a session that opened exactly one PR and has been idle for 2 hours. Tokens leave out cache reads.
+- **Code** finds new agent logs in `~/.claude/projects`, counts tokens and active minutes, and checks each value against the log. It logs a `run` event for each task that a session worked on, when the session has been idle for 2 hours.
+  - A session worked on a task when it opened the task's pull request or moved the task to In Development. The work belongs to the task that the last command named, by its ID, pull request or branch. Tasks that one command names together share the time and the cost equally.
+  - Minutes leave out the time before your messages and pauses of more than 5 minutes, so a task that waits for your review costs no time. Work after a task is done doesn't count.
+  - Tokens leave out cache reads, and the cost includes them. A model without a price in `PRICES` gives no event and a line in the log.
 - **Haiku** (`claude-haiku-4-5`, no tools) gets `haiku-instructions.md` plus the task and final message of an agent that gave a verdict, with secrets removed by pattern. It returns the fields of the review. No new review means no Haiku call. A run makes 10 calls at most, and a failed log is tried 3 times.
 - Events that the workflow logs itself win: the collector skips a PR that already has one. Its findings go straight into `issues-archive.jsonl` (`"collector": true`), so they never start the weekly review.
 - `data/collector-state.json` holds what is done, and `data/collector.log` the last 1,000 lines.
@@ -291,8 +310,8 @@ The server refuses requests that another website could send. This covers every r
 | DELETE | `/tasks/<id>` | | Delete a task |
 | POST | `/projects/add`, `/repos/add`, `/workTypes/add` | `{name}` | Add a tag value |
 | DELETE | `/projects/<name>` (same for repos, workTypes) | | Remove a tag value |
-| GET | `/metrics` (`?force=1`) | | The 20 metrics. `force=1` skips the cache only if the cache is more than 60 seconds old. Returns status 500 with `{error}` if `metrics.py` is missing or fails. The board keeps working. |
-| POST | `/events` | an event (see "Event fields") | Log a review, gate, run, escape or fix event. An invalid event gets 400. |
+| GET | `/metrics` (`?force=1`) | | The weekly numbers of the Metrics page. `force=1` skips the cache only if the cache is more than 60 seconds old. Returns status 500 with `{error}` if `metrics.py` is missing or fails. The board keeps working. |
+| POST | `/events` | an event (see "Event fields") | Log an event. An invalid event gets 400. |
 
 ### Event fields
 
@@ -301,10 +320,12 @@ Every event has `kind`. The server adds `at` (UTC time) if you leave it out. Unk
 | kind | Required | Optional |
 |---|---|---|
 | `review` | `repo`, `pr`, `verdict` (`approved` or `changes_requested`), `round` (whole number, 1 or more) | `sha`, `taskId`, `size`, `reviewer`, `findings` (whole number) |
-| `gate` | `repo`, `pr`, `decision` (`pass` or `stop`) | `sha`, `size`, `reason` |
-| `run` | `repo`, `tokens` (whole number), and `taskId` or `pr` | `size`, `model`, `pattern` (`single`, `builder_verifier`, `parallel`, `best_of_n`, `council`, `specialist_reviewers`, `combined`), `agents` (whole number), `minutes` (number) |
-| `escape` | `repo`, `causedByPr` | `taskId`, `stage` (`user` or `after_deploy`) |
-| `fix` | `pattern`, `level` (`architecture`, `types_lint`, `test` or `rule`) | |
+| `gate` | `repo`, `pr`, `decision` (`pass`, `stop` or `not_ready`) | `sha`, `taskId`, `size`, `marked` (`auto` when the pull request was marked for auto-merge, or `human`), `reason` |
+| `change` | `repo`, `pr`, `reason`, `category` (`bug`, `missed_requirement`, `design`, `repo_rule`, `security`, `performance`, `missing_test`, `documentation` or `out_of_scope`) | `taskId`, `size`, `file`, `pattern`, `why` |
+| `run` | `repo`, `tokens` (whole number), and `taskId` or `pr` | `size`, `model`, `pattern` (`single`, `builder_verifier`, `parallel`, `best_of_n`, `council`, `specialist_reviewers`, `combined`), `agents` (whole number), `minutes` (number), `cost` (US dollars) |
+| `escape` | `repo`, `causedByPr` | `taskId`, `stage` (`user` or `after_deploy`), `issue`, `category` (as in `change`), `file`, `pattern`, `why` |
+| `retro` | `suggestion` | `why`, `level` (as in `fix`), `repo` |
+| `fix` | `pattern`, `level` (`architecture`, `types_lint`, `test` or `rule`) | Stored, but not on the Metrics page |
 
 Example: log a review.
 
@@ -342,7 +363,7 @@ Make sure to replace `<task_id>` with the ID of the task that waits, and `<block
 
 ```
 server.py                 Local server and JSON API
-metrics.py                Builds the 20 metrics, logs events, copies review issues
+metrics.py                Calculates the metrics per week, logs events, copies review issues
 collect.py                Hourly collector
 haiku-instructions.md     Haiku's instructions
 test_collect.py           Tests for collect.py (python -m unittest test_collect)
@@ -355,7 +376,7 @@ static/index.html         Page layout and sidebar
 static/styles.css         Styles
 static/app.js             Board logic (views, filters, drag and drop, task form)
 static/metrics.js         Metrics page logic
-static/charts.js          Draws each metric's chart (the `chart` field; its shapes are described in metrics.py)
+static/charts.js          Draws the line, column and pie charts
 static/metrics.css        Metrics page styles
 data/settings.json        Your settings (optional, you create it)
 data/board.json           Your tasks (created on first save)

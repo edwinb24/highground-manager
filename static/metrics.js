@@ -1,41 +1,392 @@
 'use strict'
 
 // Metrics page. app.js calls MetricsPage.show(container) when #metrics opens and MetricsPage.hide() on every other view.
+// The server sends one report per week plus "all" (see compute_report in metrics.py); this file only shows them.
 const MetricsPage = (() => {
     const REFRESH_MS = 5 * 60 * 1000
     const SAFE_URL = /^https?:\/\//i
-    // These rows hold facts that the chart can't show.
-    const ROWS_ALWAYS_SHOWN = new Set(['measurement-health', 'policy-compliance'])
-    const page = {container: null, open: false, timer: null, request: 0, controller: null, loading: false,
-        payload: null, loadedAt: 0, failure: null, built: false, openData: new Set()}
-    const parts = {}
-
-    const node = (tag, className, text) => {
-        const created = document.createElement(tag)
-        if (className) created.className = className
-        if (text !== undefined && text !== null) created.textContent = text
-        return created
+    const ALL = 'all'
+    const NOT_RECORDED = 'not recorded'
+    const CATEGORIES = {
+        bug: 'Bug', missed_requirement: 'Missed requirement', design: 'Design', repo_rule: 'Repo rule', security: 'Security',
+        performance: 'Performance', missing_test: 'Missing test', documentation: 'Documentation', out_of_scope: 'Out of scope',
     }
+    const LEVELS = {architecture: 'Architecture', types_lint: 'Types or lint', test: 'Test', rule: 'Rule'}
+    const page = {container: null, open: false, timer: null, request: 0, controller: null, loading: false,
+        payload: null, loadedAt: 0, failure: null, built: false, tab: 'errors', period: null}
+    const parts = {}
+    const {node} = MetricsChart
 
+    // ---- text ----
     const formatTime = iso => {
         const date = new Date(iso)
         if (!iso || Number.isNaN(date.getTime())) return ''
         return date.toLocaleString(undefined, {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'})
     }
+    // "2026-11-30" is a calendar day, so it must not move with the time zone.
+    const dayOf = (iso, plus = 0) => {
+        const [year, month, day] = iso.split('-').map(Number)
+        return new Date(year, month - 1, day + plus).toLocaleDateString(undefined, {month: 'short', day: 'numeric'})
+    }
+    const weekName = iso => `${dayOf(iso)} – ${dayOf(iso, 6)}`
+    const count = (number, one, many = `${one}s`) => `${number} ${number === 1 ? one : many}`
+    const share = (part, whole) => (whole ? `${Math.round(100 * part / whole)}%` : '–')
+    const whole = value => String(Math.round(value))
+    const decimals = value => (value ? value.toFixed(2) : '0')
+    const money = value => `$${value >= 100 ? Math.round(value) : value.toFixed(2)}`
+    const tokens = value => (value >= 1e6 ? `${(value / 1e6).toFixed(1)}M` : value >= 1000 ? `${Math.round(value / 1000)}k` : whole(value))
+    const minutes = value => (value < 60 ? `${Math.round(value)} min` : `${Math.floor(value / 60)} h ${Math.round(value % 60)} min`)
+    const periodName = () => (page.period === ALL ? 'the recorded weeks' : weekName(page.period))
+    const startText = kind => {
+        const start = page.payload.recordedFrom[kind]
+        return start ? `The first recorded week is ${weekName(start)}.` : 'Nothing is recorded yet.'
+    }
+
+    // ---- building blocks ----
+    function card(title, {wide = false, note = ''} = {}) {
+        const box = node('article', wide ? 'metricsCard metricsCardWide' : 'metricsCard')
+        box.append(node('h3', 'metricsCardTitle', title))
+        if (note) box.append(node('p', 'metricsCardNote', note))
+        return box
+    }
+
+    const empty = text => node('p', 'metricsCardEmpty', text)
+
+    function tile(label, value, detail) {
+        const box = node('article', 'metricsTile')
+        box.append(node('h3', 'metricsTileLabel', label), node('p', 'metricsTileValue', value), node('p', 'metricsTileDetail', detail))
+        return box
+    }
+
+    function linkOr(text, href, className) {
+        if (!SAFE_URL.test(href || '')) return node('span', className, text)
+        const link = node('a', `${className} metricsLink`, text)
+        link.href = href
+        link.target = '_blank'
+        link.rel = 'noopener noreferrer'
+        return link
+    }
+
+    // `rows` hold text or nodes. Numeric columns are named in `numbers`.
+    function tableOf(headers, rows, numbers = []) {
+        const scroller = node('div', 'metricsTableScroller')
+        const grid = node('table', 'metricsTable')
+        const top = node('thead')
+        const head = node('tr')
+        headers.forEach((text, index) => {
+            const cell = node('th', numbers.includes(index) ? 'metricsTableHead metricsTableHeadNumber' : 'metricsTableHead', text)
+            cell.scope = 'col'
+            head.append(cell)
+        })
+        top.append(head)
+        const body = node('tbody')
+        for (const row of rows) {
+            const line = node('tr')
+            row.forEach((value, index) => {
+                const cell = node('td', numbers.includes(index) ? 'metricsTableCell metricsTableCellNumber' : 'metricsTableCell')
+                cell.append(value)
+                line.append(cell)
+            })
+            body.append(line)
+        }
+        grid.append(top, body)
+        scroller.append(grid)
+        return scroller
+    }
+
+    function prCell(pr) {
+        const cell = node('span', 'metricsPr')
+        cell.append(linkOr(`PR ${pr.pr}`, pr.href, 'metricsPrNumber'), node('span', 'metricsPrRepo', pr.repo))
+        return cell
+    }
+
+    const stateText = pr => ({merged: 'Merged since', open: 'Still open', closed: 'Closed without a merge'}[pr.state] || '')
+
+    function titleCell(pr) {
+        const cell = node('span', 'metricsPr')
+        cell.append(node('span', 'metricsPrTitle', pr.title || 'No title'), node('span', 'metricsPrRepo', stateText(pr)))
+        return cell
+    }
+
+    // ---- tabs ----
+    function trendCard() {
+        const {trend, weeks} = page.payload
+        const box = card('Tasks and errors per week', {wide: true, note: 'Each point is one week, with the date of its Monday. Click a week to show it on the whole page.'})
+        box.append(MetricsChart.lines({
+            labels: weeks.map(weekName),
+            ticks: weeks.map(week => dayOf(week)),
+            selected: weeks.indexOf(page.period),
+            emptyText: 'no value',
+            onPick: index => pickPeriod(weeks[index]),
+            bands: [
+                {title: 'Count', height: 'tall', whole: true, format: whole, series: [
+                    {label: 'Tasks closed', tone: 'main', values: trend.map(week => week.tasks)},
+                    {label: 'Errors', tone: 'second', values: trend.map(week => week.errors)},
+                ]},
+                {title: 'Errors per task', height: 'low', whole: false, format: decimals, series: [
+                    {label: 'Errors per task', tone: 'third', values: trend.map(week => week.perTask)},
+                ]},
+            ],
+        }))
+        box.append(node('p', 'metricsCardNote', `${startText('errors')} Errors per task has no value in a week without closed tasks.`))
+        return box
+    }
+
+    function errorLine(error) {
+        const line = node('details', 'metricsError')
+        const summary = node('summary', 'metricsErrorLine')
+        const where = error.where.join(', ') + (error.more ? ` and ${error.more} more` : '')
+        summary.append(node('span', 'metricsErrorCount', `${error.count}×`), node('span', 'metricsErrorCell metricsErrorTitle', error.title),
+            node('span', 'metricsErrorCell', where || 'Place not logged'), node('span', 'metricsErrorCell', error.why))
+        line.append(summary)
+        const more = node('p', 'metricsErrorMore', error.type)
+        if (SAFE_URL.test(error.href)) more.append(' · ', linkOr('Open on GitHub', error.href, 'metricsErrorLink'))
+        line.append(more)
+        return line
+    }
+
+    function errorsTab(report) {
+        const {payload} = page
+        const index = payload.weeks.indexOf(page.period)
+        const current = payload.trend[index]
+        const previous = payload.trend[index - 1]
+        const tileOf = (label, week, missing) => {
+            if (!week) return tile(label, '–', missing)
+            if (week.errors === null) return tile(label, '–', `Errors were not recorded in ${weekName(week.week)}.`)
+            const commits = payload.reports[week.week].errors.commits
+            if (!commits) return tile(label, '–', `No commits in ${weekName(week.week)}.`)
+            return tile(label, decimals(week.perCommit), `${count(week.errors, 'error')} in ${count(commits, 'commit')}, ${weekName(week.week)}`)
+        }
+        const all = payload.reports[ALL].errors
+        const tiles = node('div', 'metricsTiles')
+        tiles.append(
+            tileOf('Errors per commit, this week', current, 'Choose one week to see this number.'),
+            tileOf('Errors per commit, the week before', previous, page.period === ALL ? 'Choose one week to see this number.' : 'There is no earlier week.'),
+            tile('Errors per commit, average', payload.averagePerCommit === null ? '–' : decimals(payload.averagePerCommit),
+                `${count(all.errors, 'error')} in ${count(all.commits, 'commit')}, all recorded weeks`),
+        )
+        const list = card('Errors, most frequent first', {wide: true, note: 'Errors that occurred equally often are in order of importance. Click a line to read all of it.'})
+        if (!report.recorded) list.append(empty(`Errors were not recorded in ${periodName()}. ${startText('errors')}`))
+        else if (!report.list.length) list.append(empty(`No errors in ${periodName()}.`))
+        else {
+            const head = node('div', 'metricsErrorLine metricsErrorHead')
+            head.append(...['Times', 'Error', 'Where', 'Why it matters'].map(text => node('span', 'metricsErrorCell', text)))
+            list.append(head, ...report.list.map(errorLine))
+        }
+        const types = card('Errors by type')
+        const repos = card('Errors and commits per repo')
+        if (report.recorded) {
+            types.append(MetricsChart.columns({
+                groups: report.types.map(type => ({label: type.label, values: [type.count]})),
+                series: [{label: 'Errors', tone: 'second'}], format: whole, whole: true, emptyText: NOT_RECORDED, firstHeader: 'Type',
+            }))
+            repos.append(MetricsChart.columns({
+                groups: report.repos.map(repo => ({label: repo.label, values: [repo.errors, repo.commits]})),
+                series: [{label: 'Errors', tone: 'second'}, {label: 'Commits', tone: 'main'}],
+                format: whole, whole: true, emptyText: NOT_RECORDED, firstHeader: 'Repo',
+            }))
+        } else {
+            for (const box of [types, repos]) box.append(empty(`Errors were not recorded in ${periodName()}.`))
+        }
+        return [tiles, trendCard(), list, types, repos]
+    }
+
+    function mergeTab(report) {
+        const chart = card('PRs marked for auto-merge', {note: 'The tripwire stops a tiny or small PR that needs your review, for example because it adds a package.'})
+        const stopped = card('PRs that the tripwire stopped', {wide: true})
+        const total = report.merged + report.stopped
+        if (!report.recorded) {
+            for (const box of [chart, stopped]) box.append(empty(`Merge decisions were not recorded in ${periodName()}. ${startText('gate')}`))
+        } else {
+            chart.append(total ? MetricsChart.pie({name: 'PRs marked for auto-merge', slices: [
+                {label: 'Merged automatically', value: report.merged, tone: 'main'},
+                {label: 'Stopped by the tripwire', value: report.stopped, tone: 'second'},
+            ]}) : empty(`No PR was marked for auto-merge in ${periodName()}.`))
+            stopped.append(report.list.length
+                ? tableOf(['PR', 'What it is', 'Why it was stopped'], report.list.map(pr => [prCell(pr), titleCell(pr), pr.reason]))
+                : empty(`The tripwire stopped no PR in ${periodName()}.`))
+        }
+        const repos = card('Auto-merge and review per repo', {note: 'The small numbers show the PRs behind each percentage.'})
+        const cell = (part, all, known) => {
+            const box = node('span', 'metricsShare')
+            box.append(node('strong', 'metricsShareValue', known ? share(part, all) : '–'),
+                node('span', 'metricsShareDetail', !known ? NOT_RECORDED : all ? `${part} of ${all}` : 'no PRs'))
+            return box
+        }
+        repos.append(tableOf(['Repo', 'Auto-merged', 'Your review asked for a change'], report.repos.map(repo => [
+            repo.label, cell(repo.merged, repo.marked, report.recorded), cell(repo.changed, repo.human, report.changesRecorded),
+        ]), [1, 2]))
+        if (!report.changesRecorded) repos.append(node('p', 'metricsCardNote', `Your change requests were not recorded in ${periodName()}. ${startText('change')}`))
+        return [chart, repos, stopped]
+    }
+
+    function reviewsTab(report) {
+        const chart = card('Tasks closed, by what your review asked for')
+        const list = card('PRs that you sent back for changes', {wide: true})
+        if (!report.recorded) {
+            for (const box of [chart, list]) box.append(empty(`Your change requests were not recorded in ${periodName()}. ${startText('change')}`))
+        } else {
+            chart.append(report.tasks ? MetricsChart.pie({name: 'Tasks closed', slices: [
+                {label: 'You requested a change', value: report.changed, tone: 'second'},
+                {label: 'You reviewed it, no change', value: report.clean, tone: 'third'},
+                {label: 'Did not need your review', value: report.unseen, tone: 'main'},
+            ]}) : empty(`No task was closed in ${periodName()}.`))
+            list.append(report.list.length
+                ? tableOf(['PR', 'What it is', 'Why it could not merge', 'Type of mistake'], report.list.map(pr => [
+                    prCell(pr), titleCell(pr), pr.reason, node('span', 'metricsTag', CATEGORIES[pr.category] || 'Not classified')]))
+                : empty(`You requested no changes in ${periodName()}.`))
+        }
+        const loops = card('Review loops until a PR passed', {note: 'A PR that passes its first review has 1 loop. Each rejection, by an agent or by you, adds 1.'})
+        if (report.loops.average === null) loops.append(empty(`No PR with a logged review passed in ${periodName()}.`))
+        else {
+            loops.append(node('p', 'metricsBigNumber', report.loops.average.toFixed(1)), node('p', 'metricsCardNote', `Average of ${count(report.loops.list.length, 'PR')}`))
+            loops.append(tableOf(['PR', 'What it is', 'Loops'], report.loops.list.map(pr => [prCell(pr), pr.title || 'No title', String(pr.loops)]), [2]))
+        }
+        return [chart, loops, list]
+    }
+
+    function costTab(report) {
+        if (!report.closed) {
+            const none = card('Time and cost by task size', {wide: true})
+            none.append(empty(`No task was closed in ${periodName()}.`))
+            return [none]
+        }
+        const known = value => value !== null
+        const chartOf = (title, key, label, format, isWhole) => {
+            const box = card(title)
+            box.append(MetricsChart.columns({
+                groups: report.sizes.map(size => ({label: size.label, values: [size[key]]})),
+                series: [{label, tone: 'main'}], format, whole: isWhole, emptyText: 'no data', firstHeader: 'Size',
+            }))
+            return box
+        }
+        const sizes = card('By task size', {wide: true, note: `${report.measured} of ${count(report.closed, 'closed task')} could be measured from the Claude logs.`})
+        sizes.append(tableOf(['Size', 'Tasks closed', 'Measured', 'Average time', 'Average cost', 'Average tokens', 'Total cost'], report.sizes.map(size => [
+            size.label, String(size.closed), String(size.measured), known(size.minutes) ? minutes(size.minutes) : '–', known(size.cost) ? money(size.cost) : '–',
+            known(size.tokens) ? tokens(size.tokens) : '–', known(size.totalCost) ? money(size.totalCost) : '–',
+        ]), [1, 2, 3, 4, 5, 6]))
+        sizes.append(node('p', 'metricsCardNote', 'Time is the time that agents worked, without the time that a task waited for you. Cost is an estimate at API prices, not your bill. Tasks done together share their time and cost equally.'))
+        const cards = [chartOf('Average working time', 'minutes', 'Minutes', whole, true), chartOf('Average cost', 'cost', 'US dollars', money, false), sizes]
+        if (report.list.length) {
+            const tasks = card('Each measured task, most expensive first', {wide: true})
+            tasks.append(tableOf(['Task', 'Size', 'Time', 'Cost', 'Tokens'], report.list.map(task => {
+                const link = node('a', 'metricsLink', `${task.code} ${task.title}`.trim())
+                link.href = `#task/${encodeURIComponent(task.id)}`
+                return [link, task.size || '–', minutes(task.minutes), money(task.cost), tokens(task.tokens)]
+            }), [2, 3, 4]))
+            cards.push(tasks)
+        }
+        return cards
+    }
+
+    function retroTab(report) {
+        const box = card('Suggestions from /retro', {wide: true})
+        box.append(report.list.length
+            ? tableOf(['Suggestion', 'Why', 'Fix level', 'Repo'], report.list.map(item => [
+                item.suggestion, item.why || '–', item.level ? node('span', 'metricsTag', LEVELS[item.level] || item.level) : '–', item.repo || '–']))
+            : empty(`/retro saved no suggestions in ${periodName()}. It saves them each time you run it.`))
+        return [box]
+    }
+
+    const TABS = [
+        ['errors', 'Errors', errorsTab], ['merge', 'Auto-merge', mergeTab], ['reviews', 'Reviews', reviewsTab],
+        ['cost', 'Time and cost', costTab], ['retro', 'Retro', retroTab],
+    ]
+
+    // ---- page ----
+    function pickPeriod(period) {
+        page.period = period
+        MetricsChart.hideTip()
+        renderControls()
+        renderBody()
+    }
+
+    function pickTab(name, focus = false) {
+        page.tab = name
+        MetricsChart.hideTip()
+        renderControls()
+        renderBody()
+        if (focus) parts.tabs.get(name).focus()
+    }
+
+    function stepNode(label, text, step) {
+        const button = node('button', 'button ghost small metricsStep', text)
+        button.type = 'button'
+        button.setAttribute('aria-label', label)
+        button.addEventListener('click', () => {
+            const {weeks} = page.payload
+            pickPeriod(weeks[weeks.indexOf(page.period) + step])
+        })
+        return button
+    }
 
     function build() {
+        const bar = node('div', 'metricsTabs')
+        bar.setAttribute('role', 'tablist')
+        bar.setAttribute('aria-label', 'Metrics')
+        parts.tabs = new Map(TABS.map(([name, label]) => {
+            const tab = node('button', 'metricsTab', label)
+            tab.type = 'button'
+            tab.id = `metrics-tab-${name}`
+            tab.setAttribute('role', 'tab')
+            tab.setAttribute('aria-controls', 'metrics-panel')
+            tab.addEventListener('click', () => pickTab(name))
+            bar.append(tab)
+            return [name, tab]
+        }))
+        bar.addEventListener('keydown', event => {
+            const names = TABS.map(([name]) => name)
+            const index = names.indexOf(page.tab)
+            const target = {ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: names.length - 1}[event.key]
+            if (target === undefined) return
+            event.preventDefault()
+            pickTab(names[(target + names.length) % names.length], true)
+        })
+        parts.week = node('select', 'metricsWeek')
+        parts.week.setAttribute('aria-label', 'Week')
+        parts.week.addEventListener('change', () => pickPeriod(parts.week.value))
+        parts.before = stepNode('Previous week', '←', -1)
+        parts.after = stepNode('Next week', '→', 1)
         parts.status = node('p', 'metricsHeaderStatus')
         parts.status.setAttribute('role', 'status')
-        parts.refresh = node('button', 'button ghost small metricsHeaderRefresh', 'Refresh')
+        parts.refresh = node('button', 'button ghost small', 'Refresh')
         parts.refresh.type = 'button'
         parts.refresh.addEventListener('click', () => load(true))
+        const header = node('div', 'metricsHeader')
+        header.append(parts.before, parts.week, parts.after, parts.status, parts.refresh)
         parts.notice = node('p', 'metricsNotice')
         parts.notice.setAttribute('role', 'status')
         parts.body = node('div', 'metricsBody')
-        const header = node('div', 'metricsHeader', null)
-        header.append(parts.status, parts.refresh)
-        page.container.replaceChildren(header, parts.notice, parts.body)
+        parts.body.id = 'metrics-panel'
+        parts.body.setAttribute('role', 'tabpanel')
+        parts.root = node('div', 'metricsPage')
+        parts.root.append(bar, header, parts.notice, parts.body)
+        page.container.replaceChildren(parts.root)
         page.built = true
+    }
+
+    function renderControls() {
+        const {payload} = page
+        for (const [name, tab] of parts.tabs) {
+            const active = name === page.tab
+            tab.classList.toggle('metricsTabActive', active)
+            tab.setAttribute('aria-selected', String(active))
+            tab.tabIndex = active ? 0 : -1
+        }
+        parts.body.setAttribute('aria-labelledby', `metrics-tab-${page.tab}`)
+        const weeks = payload ? payload.weeks : []
+        const options = [...weeks].reverse().map(week => [week, weekName(week)])
+        if (payload) options.push([ALL, 'All weeks'])
+        parts.week.replaceChildren(...options.map(([value, text]) => {
+            const option = node('option', '', text)
+            option.value = value
+            return option
+        }))
+        parts.week.value = page.period
+        parts.week.disabled = !payload
+        const index = weeks.indexOf(page.period)
+        parts.before.disabled = index < 1
+        parts.after.disabled = index < 0 || index === weeks.length - 1
     }
 
     function renderHeader() {
@@ -56,88 +407,14 @@ const MetricsPage = (() => {
         parts.notice.hidden = !notes.length
     }
 
-    function rowNode(row) {
-        const item = node('li', 'metricsCardRow')
-        item.append(node('span', 'metricsCardRowLabel', row.label))
-        const value = row.value === undefined || row.value === null ? '' : String(row.value)
-        if (typeof row.href === 'string' && SAFE_URL.test(row.href)) {
-            const link = node('a', 'metricsCardRowLink', value || 'Open')
-            link.href = row.href
-            link.target = '_blank'
-            link.rel = 'noopener noreferrer'
-            item.append(link)
-        } else {
-            item.append(node('span', 'metricsCardRowValue', value))
-        }
-        return item
-    }
-
-    function cardNode(metric) {
-        const card = node('article', 'metricsCard')
-        const head = node('header', 'metricsCardHead')
-        head.append(node('span', 'metricsCardNumber', String(metric.number)), node('h3', 'metricsCardTitle', metric.title))
-        if (metric.status === 'partial') head.append(node('span', 'metricsCardTag', 'Partial'))
-        card.append(head)
-
-        if (metric.status === 'no_data') {
-            card.append(node('p', 'metricsCardValue metricsCardValueEmpty', 'No data yet'))
-            if (metric.needs) card.append(node('p', 'metricsCardNeeds', metric.needs))
-        } else {
-            card.append(node('p', 'metricsCardValue', metric.value === null || metric.value === undefined ? '' : String(metric.value)))
-            if (metric.detail) card.append(node('p', 'metricsCardDetail', metric.detail))
-            if (metric.status === 'partial' && metric.needs) card.append(node('p', 'metricsCardNeeds', metric.needs))
-        }
-        if (metric.chart) card.append(MetricsChart.draw(metric.chart, metric))
-        const rows = Array.isArray(metric.rows) ? metric.rows.slice(0, 8) : []
-        const rowsShown = ROWS_ALWAYS_SHOWN.has(metric.id) || !metric.chart
-        const list = node('ul', 'metricsCardRows')
-        for (const row of rows) list.append(rowNode(row))
-        if (rows.length && rowsShown) card.append(list)
-        const marks = metric.chart ? MetricsChart.table(metric.chart) : null
-        if (marks || (rows.length && !rowsShown)) {
-            const data = node('details', 'metricsCardData')
-            data.open = page.openData.has(metric.id)
-            data.addEventListener('toggle', () => page.openData[data.open ? 'add' : 'delete'](metric.id))
-            data.append(node('summary', 'metricsCardDataSummary', 'Show data'))
-            if (rows.length && !rowsShown) data.append(list)
-            if (marks) data.append(marks)
-            card.append(data)
-        }
-        if (metric.measures) {
-            const measures = node('p', 'metricsCardText')
-            measures.append(node('strong', 'metricsCardTextLabel', 'Measures: '), document.createTextNode(metric.measures))
-            card.append(measures)
-        }
-        if (metric.useful) {
-            const useful = node('p', 'metricsCardText')
-            useful.append(node('strong', 'metricsCardTextLabel', 'Why it helps: '), document.createTextNode(metric.useful))
-            card.append(useful)
-        }
-        return card
-    }
-
     function renderBody() {
-        const payload = page.payload
-        if (!payload) {
+        if (!page.payload) {
             parts.body.replaceChildren(node('p', 'metricsEmpty', page.failure ? 'No metrics to show.' : 'Loading metrics…'))
             return
         }
-        const groups = new Map()
-        for (const metric of payload.metrics || []) {
-            const key = metric.group || 'Other'
-            if (!groups.has(key)) groups.set(key, [])
-            groups.get(key).push(metric)
-        }
-        const sections = []
-        for (const [name, metrics] of groups) {
-            const section = node('section', 'metricsGroup')
-            section.append(node('h2', 'metricsGroupTitle', name))
-            const grid = node('div', 'metricsGroupGrid')
-            for (const metric of metrics) grid.append(cardNode(metric))
-            section.append(grid)
-            sections.push(section)
-        }
-        parts.body.replaceChildren(...sections)
+        const report = page.payload.reports[page.period][page.tab]
+        const draw = TABS.find(([name]) => name === page.tab)[2]
+        parts.body.replaceChildren(...(report.failed ? [node('p', 'metricsEmpty', report.failed)] : draw(report)))
     }
 
     async function load(force = false) {
@@ -153,10 +430,13 @@ const MetricsPage = (() => {
             const response = await fetch(`/api/metrics${force ? '?force=1' : ''}`, {signal: controller.signal})
             const data = await response.json().catch(() => ({}))
             if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`)
+            if (!data.reports) throw new Error('the server runs an older version, so restart Highground')
             if (request !== page.request || !page.open) return
             page.payload = data
             page.failure = null
             page.loadedAt = Date.now()
+            if (!data.reports[page.period]) page.period = data.defaultWeek
+            renderControls()
             renderBody()
         } catch (error) {
             if (request !== page.request || !page.open || error.name === 'AbortError') return
@@ -184,7 +464,8 @@ const MetricsPage = (() => {
             page.container = container
             page.open = true
             if (!page.built) build()
-            else if (!container.contains(parts.body)) container.replaceChildren(parts.status.parentNode, parts.notice, parts.body)
+            else if (!container.contains(parts.root)) container.replaceChildren(parts.root)
+            renderControls()
             renderHeader()
             renderBody()
             load(false)

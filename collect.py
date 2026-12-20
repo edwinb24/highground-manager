@@ -1,7 +1,8 @@
 """Hourly collector for the Metrics page. Task Scheduler runs it; see README.md.
 
-Code finds the new agent logs, counts tokens and checks every value. Claude Haiku
-(no tools) only turns a review's text into fields. Nothing new means no Haiku call.
+Code finds the new agent logs, splits each session between its tasks, adds up time and cost,
+and checks every value. Claude Haiku (no tools) only turns a review's text into fields.
+Nothing new means no Haiku call.
 """
 import argparse
 import datetime as dt
@@ -27,6 +28,17 @@ BACKFILL_DAYS = 14
 REVIEW_IDLE = 5 * 60
 RUN_IDLE = 2 * 3600
 ACTIVE_GAP = 5 * 60
+AFTER_DONE = dt.timedelta(minutes=10)
+TOKEN_KINDS = ("input_tokens", "cache_creation_input_tokens", "output_tokens")  # cache reads are left out
+# US dollars per million tokens at API prices: input, output, cache read. A 5-minute cache write costs 1.25 times
+# the input and a 1-hour write 2 times. Checked on 2026-12-20: https://platform.claude.com/docs/en/about-claude/pricing
+PRICES = {
+    "claude-fable-5-2": (8, 40, 0.20), "claude-fable-5-1": (10, 50, 0.25), "claude-fable-5": (10, 50, 1),
+    "claude-opus-5-5": (4, 20, 0.20), "claude-opus-5": (5, 25, 0.50), "claude-opus-4-8": (5, 25, 0.50),
+    "claude-sonnet-5-5": (2, 10, 0.10), "claude-sonnet-5": (2, 10, 0.20), "claude-sonnet-4-6": (3, 15, 0.30),
+    "claude-haiku-5-5": (0.10, 0.50, 0.01), "claude-haiku-4-5": (1, 5, 0.10),
+}
+LONG_PROMPT = {"claude-haiku-5-5": (0.50, 2.50, 0.05)}  # for prompts of more than 100,000 tokens
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 VERDICT = re.compile(r"\bAPPROVED\b|\bCHANGES[ _]REQUESTED\b", re.I)
 PR_URL = re.compile(r"github\.com/" + re.escape(metrics.OWNER) + r"/([\w-]+)/pull/(\d+)")
@@ -109,7 +121,7 @@ def clean_review(answer, task, final):
     for item in answer.get("findings") or []:
         if not isinstance(item, dict) or item.get("severity") not in ("blocker", "must-fix", "suggestion"):
             continue
-        found = {k: redact(str(item.get(k) or ""))[:400] for k in ("severity", "rule", "file", "issue", "fix")}
+        found = {k: redact(str(item.get(k) or ""))[:400] for k in ("severity", "rule", "file", "issue", "fix", "pattern", "why")}
         for key in ("rule", "file"):
             if found[key] and found[key].replace("`", "") not in final.replace("`", ""):
                 found[key] = ""
@@ -168,60 +180,189 @@ def save_review(review, at, state, dry):
                 handle.write(json.dumps(issue, ensure_ascii=False) + "\n")
 
 
+def blocks_of(row, kind):
+    """The blocks of one type ("tool_use", "tool_result") in a log row."""
+    message = row.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    return [b for b in content if isinstance(b, dict) and b.get("type") == kind] if isinstance(content, list) else []
+
+
+def is_prompt(row):
+    """True for a message that the user typed, so the time before it is waiting time."""
+    if row.get("type") != "user" or row.get("isMeta") or blocks_of(row, "tool_result"):
+        return False
+    return bool(text_of((row.get("message") or {}).get("content")).strip())
+
+
 def created_prs(rows):
-    """PRs that this session opened itself: `gh pr create` calls and the link each printed."""
-    calls, prs = set(), set()
+    """{tool call: (repo, number)} for the PRs that this session opened itself with `gh pr create`."""
+    calls, prs = set(), {}
     for row in rows:
-        content = (row.get("message") or {}).get("content") if isinstance(row.get("message"), dict) else None
-        for block in content if isinstance(content, list) else []:
-            if not isinstance(block, dict):
-                continue
-            if block.get("type") == "tool_use" and re.search(
-                    r"(?:^|&&|;|\n)\s*gh pr create\b", str((block.get("input") or {}).get("command", ""))):
+        for block in blocks_of(row, "tool_use"):
+            if re.search(r"(?:^|&&|;|\n)\s*gh pr create\b", str((block.get("input") or {}).get("command", ""))):
                 calls.add(block.get("id"))
-            elif block.get("type") == "tool_result" and block.get("tool_use_id") in calls:
-                prs.update((r, int(n)) for r, n in PR_URL.findall(json.dumps(block.get("content"))))
+        for block in blocks_of(row, "tool_result"):
+            if block.get("tool_use_id") in calls:
+                found = {(r, int(n)) for r, n in PR_URL.findall(json.dumps(block.get("content")))}
+                if len(found) == 1:
+                    prs[block["tool_use_id"]] = found.pop()
     return prs
 
 
-def run_event(rows, agent_rows):
-    """Count a session that opened exactly one PR. Cache reads are left out of the tokens."""
-    prs = created_prs(rows)
-    if len(prs) != 1:
+def task_names(tasks, branches):
+    """{task id: pattern} that finds a task in a tool call: its ID, its PR or its branch."""
+    names = {}
+    for task in tasks:
+        words = [re.escape(task["id"])]
+        key = metrics.pr_number_from_link(task.get("prLink", ""))
+        if key:
+            repo, number = re.escape(key[0]), key[1]
+            words += [rf"{repo}/pulls?/{number}\b", rf"gh pr \w+ {number}\b[^\n;&|]*{repo}\b", rf"merge-task-pr\.sh {repo} {number}\b"]
+            branch = branches.get(key)
+            if branch and list(branches.values()).count(branch) == 1:  # the same name in two repos proves nothing
+                words.append(rf"(?<![\w/-]){re.escape(branch)}(?![\w/-])")
+        names[task["id"]] = re.compile("|".join(words))
+    return names
+
+
+def worked_tasks(rows, tasks):
+    """The tasks that this session did: it opened their PR or moved them to In Development. A mention isn't enough."""
+    opened = set(created_prs(rows).values())
+    done = [t for t in tasks if metrics.pr_number_from_link(t.get("prLink", "")) in opened]
+    calls = [json.dumps(b.get("input")) for row in rows for b in blocks_of(row, "tool_use")]
+    moves = [call for call in calls if re.search(r"in_progress|in-progress|development", call)]
+    return done + [t for t in tasks if t not in done and any(t["id"] in call for call in moves)]
+
+
+NOBODY = frozenset()
+
+
+def named_tasks(text, names):
+    return frozenset(task_id for task_id, pattern in names.items() if pattern.search(text))
+
+
+def split_session(rows, names):
+    """The tasks of each row, as a set. A tool call that names tasks starts the work on them.
+
+    Several tasks in one call are a batch, and share the work. The rows between the user's prompt
+    and that call belong to it too: they are its preparation.
+    """
+    owners, current, prompt, switched = [], NOBODY, 0, False
+    for index, row in enumerate(rows):
+        if is_prompt(row):
+            prompt, switched = index, False
+        calls = [json.dumps(b.get("input"), ensure_ascii=False) for b in blocks_of(row, "tool_use")]
+        named = NOBODY.union(*(named_tasks(call, names) for call in calls))
+        if named:
+            if not switched:
+                owners[prompt:] = [named] * (index - prompt)
+            current, switched = named, True
+        owners.append(current)
+    return owners
+
+
+def price_of(usage, model):
+    """The cost of one answer in US dollars at API prices, or None for a model without a price."""
+    name = next((n for n in PRICES if model == n or re.fullmatch(re.escape(n) + r"-\d{8}", model)), None)
+    if not name:
         return None
-    repo, pr = next(iter(prs))
-    if repo not in metrics.REPOS:
-        return None
-    usage, models, stamps = {}, {}, []
-    main_rows = {id(row) for row in rows}
-    for row in rows + [r for group in agent_rows for r in group]:
-        moment = metrics.parse_ts(row.get("timestamp"))
-        if moment:
-            stamps.append(moment)
-        message = row.get("message")
-        if row.get("type") == "assistant" and isinstance(message, dict) and message.get("usage"):
-            use = message["usage"]
-            usage[message.get("id")] = sum(use.get(k) or 0 for k in
-                                           ("input_tokens", "cache_creation_input_tokens", "output_tokens"))
-            if id(row) in main_rows and not str(message.get("model", "")).startswith("<"):
-                models[message["model"]] = models.get(message["model"], 0) + 1
-    stamps.sort()
-    active = sum(min(g, ACTIVE_GAP) for g in ((b - a).total_seconds() for a, b in zip(stamps, stamps[1:])) if g <= ACTIVE_GAP)
-    event = {"kind": "run", "repo": repo, "pr": pr, "agents": 1 + len(agent_rows), "tokens": sum(usage.values()),
-             "minutes": round(active / 60, 1), "at": metrics.iso(stamps[-1]), **task_for_pr(repo, pr)}
-    if models:
-        event["model"] = max(models, key=models.get)
-    if not agent_rows:
-        event["pattern"] = "single"
-    elif len(agent_rows) == 1 and review_candidate(agent_rows[0]):
-        event["pattern"] = "builder_verifier"
-    return event
+    price_in, price_out, price_read = PRICES[name]
+    written = usage.get("cache_creation_input_tokens") or 0
+    long = (usage.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0
+    read = usage.get("cache_read_input_tokens") or 0
+    fresh = usage.get("input_tokens") or 0
+    if name in LONG_PROMPT and fresh + written + read > 100_000:
+        price_in, price_out, price_read = LONG_PROMPT[name]
+    total = (fresh * price_in + (written - long) * price_in * 1.25 + long * price_in * 2
+             + read * price_read + (usage.get("output_tokens") or 0) * price_out)
+    return total * (2 if usage.get("speed") == "fast" else 1) / 1_000_000
+
+
+def active_minutes(spans):
+    """The length of the spans together. Time when two agents worked at once counts once."""
+    total, last = 0.0, None
+    for start, end in sorted(spans):
+        if last is not None and start < last:
+            start = last
+        if end > start:
+            total += (end - start).total_seconds()
+        last = end if last is None else max(last, end)
+    return total / 60
+
+
+def task_runs(rows, agent_rows, tasks, branches, counted):
+    """One run event per task that the session worked on. Tasks of a batch get equal shares. `counted` holds the time up to which a task is done:
+    a copied or continued session repeats earlier rows, and they count once."""
+    worked = {t["id"]: t for t in worked_tasks(rows, tasks)}
+    if not worked:
+        return []
+    names = task_names(worked.values(), branches)
+    owners = split_session(rows, names)
+    streams = [list(zip(rows, owners))]
+    times = [(metrics.parse_ts(r.get("timestamp")), o) for r, o in zip(rows, owners)]
+    times = [(at, owner) for at, owner in times if at]
+    for group in agent_rows:
+        first = next((r for r in group if r.get("type") == "user"), {})
+        begin = metrics.parse_ts(first.get("timestamp"))
+        owner = named_tasks(text_of((first.get("message") or {}).get("content")), names)
+        if not owner and begin:  # the agent's task is the one that the session worked on then
+            owner = next((o for at, o in reversed(times) if at <= begin), NOBODY)
+        streams.append([(row, owner) for row in group])
+    found = {task_id: {"spans": {}, "usage": {}, "agents": set(), "last": None} for task_id in worked}
+    for number, stream in enumerate(streams):
+        before = None
+        for row, owner in stream:
+            at = metrics.parse_ts(row.get("timestamp"))
+            if not at:
+                continue
+            previous, before = before, (at, owner)
+            message = row.get("message")
+            answered = row.get("type") == "assistant" and isinstance(message, dict) and message.get("usage")
+            working = previous and previous[1] == owner and not is_prompt(row) and (at - previous[0]).total_seconds() <= ACTIVE_GAP
+            for task_id in owner:
+                closed = metrics.parse_ts(worked[task_id].get("doneAt"))
+                until = metrics.parse_ts(counted.get(task_id))
+                if (closed and at > closed + AFTER_DONE) or (until and at <= until):
+                    continue
+                run = found[task_id]
+                run["agents"].add(number)
+                run["last"] = max(run["last"] or at, at)
+                if working:
+                    run["spans"].setdefault(len(owner), []).append((previous[0], at))
+                if answered:
+                    run["usage"][message.get("id")] = (message["usage"], str(message.get("model", "")), len(owner))
+    events = []
+    for task_id, run in found.items():
+        usage = [entry for entry in run["usage"].values() if not entry[1].startswith("<")]
+        if not usage:
+            continue
+        prices = [price_of(use, model) for use, model, _ in usage]
+        if None in prices:
+            log(f"No price for {', '.join(sorted({u[1] for u, p in zip(usage, prices) if p is None}))}: "
+                f"task {task_id} has no cost. Add the model to PRICES in collect.py.")
+            continue
+        models = [model for _, model, _ in usage]
+        event = {"kind": "run", "repo": worked[task_id].get("repo") or "unknown", "taskId": task_id,
+                 "size": worked[task_id].get("size") or "", "model": max(set(models), key=models.count),
+                 "agents": len(run["agents"]), "cost": round(sum(price / share for price, (_, _, share) in zip(prices, usage)), 4),
+                 "minutes": round(sum(active_minutes(spans) / share for share, spans in run["spans"].items()), 1),
+                 "tokens": round(sum((use.get(k) or 0) / share for use, _, share in usage for k in TOKEN_KINDS)),
+                 "at": run["last"].isoformat()}
+        key = metrics.pr_number_from_link(worked[task_id].get("prLink", ""))
+        if key:
+            event["pr"] = key[1]
+        events.append(event)
+    return events
 
 
 def load_state():
+    """`sessions` holds the time of each session file when it was read, and `counted` the time up to which a task is counted."""
+    state = {"since": time.time() - BACKFILL_DAYS * 86400, "agents": {}, "sessions": {}, "counted": {}, "written": []}
     if STATE.exists():
-        return json.loads(STATE.read_text(encoding="utf-8"))
-    return {"since": time.time() - BACKFILL_DAYS * 86400, "agents": {}, "sessions": [], "written": []}
+        state.update(json.loads(STATE.read_text(encoding="utf-8")))
+        if isinstance(state["sessions"], list):  # an older version: read every session again, now with costs
+            state["sessions"] = {}
+    return state
 
 
 def save_state(state):
@@ -259,17 +400,18 @@ def collect(dry=False, limit=MAX_CALLS):
         state["agents"][path.stem] = "done"
         if not dry:
             save_state(state)
-    known = {(e.get("repo"), e.get("pr")) for e in metrics.read_jsonl(DATA / metrics.EVENTS_NAME) if e.get("kind") == "run"}
+    board = json.loads((DATA / "board.json").read_text(encoding="utf-8"))
+    branches = metrics.cached_branches(DATA)
     for path in files:
-        if "subagents" in path.parts or path.stem in state["sessions"] or now - path.stat().st_mtime < RUN_IDLE:
+        changed = path.stat().st_mtime
+        if "subagents" in path.parts or state["sessions"].get(path.stem) == changed or now - changed < RUN_IDLE:
             continue
         rows = metrics.read_jsonl(path)
-        agents = [metrics.read_jsonl(f) for f in (path.parent / path.stem / "subagents").rglob("*.jsonl")] if created_prs(rows) else []
-        event = run_event(rows, agents)
-        if event and (event["repo"], event["pr"]) not in known:
-            known.add((event["repo"], event["pr"]))
+        agents = [metrics.read_jsonl(f) for f in (path.parent / path.stem / "subagents").rglob("*.jsonl")]
+        for event in task_runs(rows, agents, board["tasks"], branches, state["counted"]):
             print("WOULD LOG", event) if dry else metrics.append_event(DATA, event)
-        state["sessions"].append(path.stem)
+            state["counted"][event["taskId"]] = event["at"]
+        state["sessions"][path.stem] = changed
     if not dry:
         save_state(state)
     log(f"{'Dry run' if dry else 'Run'}: {calls} Haiku calls, {failed} failed.")

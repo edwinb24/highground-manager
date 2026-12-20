@@ -1,11 +1,17 @@
 """Highground Manager: the numbers behind the Metrics page.
 
 Collects GitHub data with the `gh` CLI (GET-type reads only), reads the local
-logs (status history, events, archived review issues) and calculates the 20
-metrics. Python standard library only.
+logs (events and archived review issues) and calculates one report per week.
+Python standard library only.
 
-Fetching and calculating are separate: `fetch_repo` talks to `gh`, and
-`compute_metrics` is pure (it only reads the `ctx` dict it receives).
+Fetching and calculating are separate: `fetch_part` talks to `gh`, and
+`compute_report` is pure (it only reads the `ctx` dict it receives).
+
+Three words have one meaning on the whole page:
+- An error is a blocker or must-fix review finding, a failed test, a failed pull
+  request check, a change that a person requests, or a bug found after the merge.
+- A commit is a commit on the main branch that is not a merge commit.
+- A week starts on Monday, in the time zone of this computer.
 """
 from __future__ import annotations
 
@@ -15,12 +21,11 @@ import json
 import os
 import re
 import shutil
-import statistics
 import subprocess
 import sys
 import threading
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from fnmatch import fnmatchcase
 from pathlib import Path
 
 import settings
@@ -28,62 +33,61 @@ import settings
 SETTINGS = settings.load()
 OWNER = SETTINGS["owner"]
 REPOS = tuple(SETTINGS["repos"])
-WINDOW_DAYS = 90
+MAX_WEEKS = 26
 CACHE_SECONDS = 300
 FORCE_MIN_AGE = 60
+CACHE_VERSION = 2
 GH_TIMEOUT = 90
 PR_LIMIT = 100
-COMMIT_PR_LIMIT = 30
-RUN_LIMIT = 200
+RUN_LIMIT = 100
 CACHE_NAME = "metrics-cache.json"
 EVENTS_NAME = "events.jsonl"
-HISTORY_NAME = "status-history.jsonl"
 ARCHIVE_NAME = "issues-archive.jsonl"
-WEEKLY_REPORT = "Weekly Code Review Report.md"
-ALWAYS = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
 MAIN = SETTINGS["mainBranch"]
-# The branch that deploys. Without one, deploys run from the main branch.
+# The branch that deploys, when it isn't the main branch.
 RELEASE = SETTINGS["releaseBranch"]
-# Deploys ran from the main branch until this date; from then on only the release branch deploys.
-RELEASE_START = settings.since(SETTINGS["releaseBranchSince"]) or ALWAYS
-POLICY_START = settings.since(SETTINGS["mergeRulesSince"]) or ALWAYS
 CHECKS_WORKFLOW = SETTINGS["checksWorkflow"]
-MERGER_NAMES = SETTINGS["accountNames"]
 MODEL_ACCOUNT = SETTINGS["modelAccount"]
-MODEL_NAME = MERGER_NAMES.get(MODEL_ACCOUNT) or MODEL_ACCOUNT or "the agent"
-# Before this moment a person only had to merge large tasks.
-HUMAN_REVIEW_START = settings.since(SETTINGS["humanReviewSince"]) or ALWAYS
-HUMAN_SIZES = tuple(size for size, reviewer in SETTINGS["reviewerBySize"].items() if reviewer == "human")
-STALE_DAYS = 7
-
+AUTO_SIZES = tuple(size for size, reviewer in SETTINGS["reviewerBySize"].items() if reviewer == "robot")
 _LOCK = threading.Lock()
 _EVENT_LOCK = threading.Lock()
 
 # ---- event validation ---------------------------------------------------------
 PATTERNS = ("single", "builder_verifier", "parallel", "best_of_n", "council", "specialist_reviewers", "combined")
 SIZES = ("tiny", "small", "medium", "large")
+LEVELS = ("architecture", "types_lint", "test", "rule")
+CATEGORIES = ("bug", "missed_requirement", "design", "repo_rule", "security", "performance", "missing_test",
+              "documentation", "out_of_scope")
 _STR, _INT, _NUM = "str", "int", "num"
 EVENT_SPECS = {
     "review": {"repo": _STR, "pr": _INT, "sha": _STR, "taskId": _STR, "size": _STR, "round": _INT,
                "verdict": _STR, "reviewer": _STR, "findings": _INT},
-    "gate": {"repo": _STR, "pr": _INT, "sha": _STR, "size": _STR, "decision": _STR, "reason": _STR},
+    "gate": {"repo": _STR, "pr": _INT, "sha": _STR, "taskId": _STR, "size": _STR, "marked": _STR,
+             "decision": _STR, "reason": _STR},
+    "change": {"repo": _STR, "pr": _INT, "taskId": _STR, "size": _STR, "reason": _STR, "category": _STR,
+               "file": _STR, "pattern": _STR, "why": _STR},
     "run": {"taskId": _STR, "repo": _STR, "pr": _INT, "size": _STR, "model": _STR, "pattern": _STR,
-            "agents": _INT, "tokens": _INT, "minutes": _NUM},
-    "escape": {"repo": _STR, "causedByPr": _INT, "taskId": _STR, "stage": _STR},
+            "agents": _INT, "tokens": _INT, "minutes": _NUM, "cost": _NUM},
+    "escape": {"repo": _STR, "causedByPr": _INT, "taskId": _STR, "stage": _STR, "issue": _STR, "category": _STR,
+               "file": _STR, "pattern": _STR, "why": _STR},
+    "retro": {"suggestion": _STR, "why": _STR, "level": _STR, "repo": _STR},
     "fix": {"pattern": _STR, "level": _STR},
 }
 EVENT_REQUIRED = {
     "review": ("repo", "pr", "verdict", "round"),
     "gate": ("repo", "pr", "decision"),
+    "change": ("repo", "pr", "reason", "category"),
     "run": ("repo", "tokens"),
     "escape": ("repo", "causedByPr"),
+    "retro": ("suggestion",),
     "fix": ("pattern", "level"),
 }
 EVENT_ENUMS = {
     "verdict": ("approved", "changes_requested"),
-    "decision": ("pass", "stop"),
-    "pattern": PATTERNS,
-    "level": ("architecture", "types_lint", "test", "rule"),
+    "decision": ("pass", "stop", "not_ready"),
+    "marked": ("auto", "human"),
+    "category": CATEGORIES,
+    "level": LEVELS,
     "stage": ("user", "after_deploy"),
     "size": SIZES,
 }
@@ -113,35 +117,6 @@ def parse_ts(value) -> dt.datetime | None:
     return parsed
 
 
-def median(values):
-    values = list(values)
-    return statistics.median(values) if values else None
-
-
-def pct(part: int, whole: int) -> str:
-    return f"{round(100 * part / whole)}%" if whole else "0%"
-
-
-def fmt_seconds(seconds: float | None) -> str:
-    if seconds is None:
-        return "n/a"
-    seconds = max(0.0, seconds)
-    if seconds < 3600:
-        return f"{round(seconds / 60)} min"
-    if seconds < 48 * 3600:
-        hours = seconds / 3600
-        return f"{hours:.1f} h".replace(".0 h", " h")
-    return f"{seconds / 86400:.1f} d".replace(".0 d", " d")
-
-
-def fmt_num(value: float) -> str:
-    if value >= 1_000_000:
-        return f"{value / 1_000_000:.1f}M"
-    if value >= 1000:
-        return f"{value / 1000:.1f}k"
-    return str(round(value))
-
-
 def read_jsonl(path: Path) -> list[dict]:
     """Read a JSON-lines file. Malformed lines and non-objects are skipped."""
     out: list[dict] = []
@@ -160,19 +135,6 @@ def read_jsonl(path: Path) -> list[dict]:
         if isinstance(row, dict):
             out.append(row)
     return out
-
-
-def since_text(start: dt.datetime) -> str:
-    return "" if start == ALWAYS else f" since {start.date()}"
-
-
-def merger_name(login) -> str:
-    return MERGER_NAMES.get(login or "", login or "unknown")
-
-
-def is_sensitive_path(path: str) -> bool:
-    path = path.replace("\\", "/")
-    return any(fnmatchcase(path, pattern) for pattern in SETTINGS["sensitivePaths"])
 
 
 # ---- events, issues -----------------------------------------------------------
@@ -210,9 +172,10 @@ def validate_event(event) -> dict:
                 raise ValueError(f"{key} must be an integer")
         elif isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
             raise ValueError(f"{key} must be a number")
-        enums = {} if (kind, key) == ("fix", "pattern") else EVENT_ENUMS  # a fix names its own pattern
-        if key in enums and value not in EVENT_ENUMS[key] and not (key == "size" and value == ""):
-            raise ValueError(f"{key} must be one of {EVENT_ENUMS[key]}")
+        # A run has a fixed list of agent patterns. Everywhere else, `pattern` names a kind of error.
+        allowed = PATTERNS if (kind, key) == ("run", "pattern") else EVENT_ENUMS.get(key)
+        if allowed and value not in allowed and not (key == "size" and value == ""):
+            raise ValueError(f"{key} must be one of {allowed}")
         if key in ("round",) and value < 1:
             raise ValueError("round must be 1 or more")
         if want in (_INT, _NUM) and value < 0:
@@ -317,74 +280,64 @@ def run_gh(args: list[str]) -> str:
 
 
 def normalize_pr(raw: dict, repo: str) -> dict:
-    """Keep only the fields the calculations need (the raw `commits` list is large)."""
-    commits = raw.get("commits") or []
-    dates = [c.get("authoredDate") or c.get("committedDate") for c in commits]
-    dates = [d for d in dates if d]
-    merge_commit = raw.get("mergeCommit") or {}
+    """Keep only the fields the calculations need."""
+    asked = [r for r in raw.get("reviews") or [] if r.get("state") == "CHANGES_REQUESTED"]
     return {
         "repo": repo,
         "number": raw.get("number"),
         "title": raw.get("title") or "",
         "url": raw.get("url") or f"https://github.com/{OWNER}/{repo}/pull/{raw.get('number')}",
-        "base": raw.get("baseRefName") or "",
         "head": raw.get("headRefName") or "",
-        "headSha": raw.get("headRefOid") or "",
         "state": raw.get("state") or "",
-        "author": (raw.get("author") or {}).get("login"),
-        "mergedBy": (raw.get("mergedBy") or {}).get("login"),
-        "createdAt": raw.get("createdAt"),
-        "mergedAt": raw.get("mergedAt"),
-        "closedAt": raw.get("closedAt"),
-        "files": [f.get("path", "") for f in raw.get("files") or []],
-        "firstCommitAt": min(dates) if dates else None,
-        "commitOids": [c.get("oid") for c in commits if c.get("oid")],
-        "mergeOid": merge_commit.get("oid"),
+        "changeRequests": [{"by": (r.get("author") or {}).get("login"), "at": r.get("submittedAt"),
+                            "text": (r.get("body") or "").strip()[:400]} for r in asked],
     }
 
 
-def normalize_run(raw: dict) -> dict:
-    keys = ("databaseId", "workflowName", "event", "headBranch", "headSha", "status", "conclusion",
-            "createdAt", "updatedAt")
-    return {k: raw.get(k) for k in keys}
+def failed_step(repo: str, run_id: int) -> str:
+    """The name of the step that failed in a run, or "" when GitHub no longer has it."""
+    try:
+        out = run_gh(["api", f"repos/{OWNER}/{repo}/actions/runs/{run_id}/jobs", "--jq",
+                      '[.jobs[] | .steps[]? | select(.conclusion == "failure") | .name][0] // ""'])
+    except RuntimeError:
+        return ""
+    return out.strip()
 
 
-def normalize_compare(raw: dict) -> dict:
-    commits = raw.get("commits") or []
-    dates = [((c.get("commit") or {}).get("committer") or {}).get("date") for c in commits]
-    return {"ahead": raw.get("ahead_by", 0), "behind": raw.get("behind_by", 0),
-            "dates": [d for d in dates if d]}
+def fetch_checks(repo: str) -> list[dict]:
+    """The failed runs of the pull request checks. A repo without that workflow has none."""
+    try:
+        out = run_gh(["run", "list", "-R", f"{OWNER}/{repo}", "--workflow", CHECKS_WORKFLOW, "--status", "failure",
+                      "--limit", str(RUN_LIMIT), "--json", "databaseId,event,headBranch,createdAt"])
+    except RuntimeError as err:
+        if "could not find any workflows" in str(err):
+            return []
+        raise
+    runs = [r for r in json.loads(out) if r.get("event") == "pull_request"]
+    return [{"branch": r.get("headBranch") or "", "createdAt": r.get("createdAt"),
+             "url": f"https://github.com/{OWNER}/{repo}/actions/runs/{r['databaseId']}",
+             "step": failed_step(repo, r["databaseId"])} for r in runs]
 
 
 def fetch_part(repo: str, part: str):
     slug = f"{OWNER}/{repo}"
     if part == "prs":
         out = run_gh(["pr", "list", "-R", slug, "--state", "all", "--limit", str(PR_LIMIT), "--json",
-                      "number,title,url,baseRefName,headRefName,headRefOid,state,author,mergedBy,createdAt,"
-                      "mergedAt,closedAt,files,mergeCommit"])
-        prs = [normalize_pr(p, repo) for p in json.loads(out)]
-        # `commits` makes GitHub's GraphQL node limit fail for 100 PRs, so ask for it on the newest only.
-        out = run_gh(["pr", "list", "-R", slug, "--state", "all", "--limit", str(COMMIT_PR_LIMIT), "--json",
-                      "number,commits"])
-        extra = {p["number"]: normalize_pr(p, repo) for p in json.loads(out)}
-        for pr in prs:
-            if pr["number"] in extra:
-                pr["firstCommitAt"] = extra[pr["number"]]["firstCommitAt"]
-                pr["commitOids"] = extra[pr["number"]]["commitOids"]
-        return prs
-    if part == "runs":
-        out = run_gh(["run", "list", "-R", slug, "--limit", str(RUN_LIMIT), "--json",
-                      "databaseId,workflowName,event,headBranch,headSha,status,conclusion,createdAt,updatedAt"])
-        return [normalize_run(r) for r in json.loads(out)]
-    if part == "compare":
-        out = run_gh(["api", f"repos/{slug}/compare/{RELEASE}...{MAIN}"])
-        return normalize_compare(json.loads(out))
+                      "number,title,url,headRefName,state,reviews"])
+        return [normalize_pr(p, repo) for p in json.loads(out)]
+    if part == "checks":
+        return fetch_checks(repo)
+    if part == "commits":
+        since = iso(now_utc() - dt.timedelta(weeks=MAX_WEEKS))[:10]
+        out = run_gh(["api", "--paginate", f"repos/{slug}/commits?sha={MAIN}&since={since}T00:00:00Z&per_page=100", "--jq",
+                      ".[] | select((.parents | length) < 2) | .commit.committer.date"])
+        return out.split()
     raise ValueError(part)
 
 
 def fetch_all(repos=REPOS) -> tuple[dict, list[str]]:
     """Fetch every repo/part in parallel. Returns ({repo: {part: data}}, [errors])."""
-    jobs = [(repo, part) for repo in repos for part in ("prs", "runs", *(("compare",) if RELEASE else ()))]
+    jobs = [(repo, part) for repo in repos for part in ("prs", "commits", *(("checks",) if CHECKS_WORKFLOW else ()))]
     results: dict = {}
     errors: list[str] = []
 
@@ -412,6 +365,12 @@ def _read_cache(path: Path) -> dict:
         return {}
 
 
+def cached_branches(data_dir: Path) -> dict:
+    """{(repo, number): branch} of the pull requests in the cache."""
+    repos = _read_cache(Path(data_dir) / CACHE_NAME).get("repos") or {}
+    return {(repo, pr["number"]): pr.get("head") or "" for repo, parts in repos.items() for pr in parts.get("prs") or []}
+
+
 def _write_cache(path: Path, cache: dict) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
@@ -422,6 +381,8 @@ def load_github(data_dir: Path, force: bool, now: dt.datetime) -> tuple[dict, st
     """Return (github data, githubAt, error). Uses the cache for 5 minutes; never raises."""
     path = Path(data_dir) / CACHE_NAME
     cache = _read_cache(path)
+    if cache.get("version") != CACHE_VERSION:  # an older version kept other data
+        cache = {}
     fetched = cache.get("fetchedAt")
     age = (now.timestamp() - fetched) if isinstance(fetched, (int, float)) else None
     fresh = age is not None and (age < FORCE_MIN_AGE or (age < CACHE_SECONDS and not force))
@@ -442,863 +403,365 @@ def load_github(data_dir: Path, force: bool, now: dt.datetime) -> tuple[dict, st
     github_at = cache.get("githubAt") if errors else iso(now)
     try:
         Path(data_dir).mkdir(parents=True, exist_ok=True)
-        _write_cache(path, {"fetchedAt": now.timestamp(), "githubAt": github_at, "error": error, "repos": merged})
+        _write_cache(path, {"version": CACHE_VERSION, "fetchedAt": now.timestamp(), "githubAt": github_at, "error": error, "repos": merged})
     except OSError:
         pass
     return merged, github_at, error
 
 
-# ---- calculations (pure) ------------------------------------------------------
+# ---- weeks --------------------------------------------------------------------
+def local_day(value, zone=None) -> dt.date | None:
+    """The calendar day of a date ("2026-12-03", already local) or of a moment, in the computer's time zone."""
+    if isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        try:
+            return dt.date.fromisoformat(value)
+        except ValueError:
+            return None
+    moment = value if isinstance(value, dt.datetime) else parse_ts(value)
+    return moment.astimezone(zone).date() if moment else None
+
+
+def week_of(day: dt.date) -> dt.date:
+    return day - dt.timedelta(days=day.weekday())
+
+
+def in_weeks(items, weeks: set) -> list:
+    """The items whose `day` is in one of the weeks."""
+    return [item for item in items if item["day"] and week_of(item["day"]) in weeks]
+
+
+# ---- records: the logs, the board and GitHub in one shape ----------------------
 def pr_number_from_link(link: str):
     match = re.search(r"github\.com/([^/]+)/([^/]+)/pull/(\d+)", link or "")
     return (match.group(2), int(match.group(3))) if match else None
 
 
-def board_sizes(board: dict) -> dict:
-    """{(repo, pr number): size} from the board's prLink; {('task', id): size} for task ids."""
-    sizes: dict = {}
-    for task in board.get("tasks", []):
-        size = task.get("size") or ""
-        if not size:
-            continue
-        key = pr_number_from_link(task.get("prLink", ""))
-        if key:
-            sizes[key] = size
-        sizes[("task", task.get("id"))] = size
-    return sizes
+def plain_title(title: str) -> str:
+    """A pull request title without its size and tags: "TINY - [Documentation] Fix x" gives "Fix x"."""
+    return re.sub(r"^(?:(?:TINY|SMALL) - )?(?:\[[^\]]*\]\s*)?", "", title or "")
 
 
-def board_human_prs(board: dict) -> set:
-    """(repo, pr number) of each task whose "Reviewed by" is human."""
-    keys = {pr_number_from_link(t.get("prLink", "")) for t in board.get("tasks", []) if t.get("reviewedBy") == "human"}
-    return keys - {None}
-
-
-def pr_size(pr: dict, sizes: dict) -> str:
-    size = sizes.get((pr["repo"], pr["number"]))
-    if size:
-        return size
-    title = pr.get("title") or ""
-    return next((size for size in ("tiny", "small") if title.startswith(f"{size.upper()} - ")), "")
-
-
-def is_sensitive_pr(pr: dict) -> bool:
-    return any(is_sensitive_path(p) for p in pr.get("files") or [])
-
-
-def all_prs(ctx: dict) -> list[dict]:
+def closed_tasks(ctx: dict) -> list[dict]:
+    """The tasks that are Done or archived, with the day they were closed."""
     out = []
-    for repo in ctx["repos"]:
-        out.extend(ctx["github"].get(repo, {}).get("prs") or [])
+    for task in ctx["board"].get("tasks", []):
+        if task.get("status") in ("done", "archived") and task.get("doneAt"):
+            out.append({**task, "day": local_day(task["doneAt"], ctx["zone"]), "key": pr_number_from_link(task.get("prLink", ""))})
     return out
 
 
-def merged_task_prs(ctx: dict) -> list[dict]:
-    """Merged PRs that are not release PRs, inside the window."""
-    cutoff = ctx["now"] - dt.timedelta(days=ctx["windowDays"])
-    out = []
-    for pr in all_prs(ctx):
-        merged = parse_ts(pr.get("mergedAt"))
-        if merged and merged >= cutoff and pr.get("base") != RELEASE:
-            out.append(pr)
+def pr_index(ctx: dict) -> dict:
+    """{(repo, number): pull request}."""
+    return {(repo, pr["number"]): pr for repo in ctx["repos"] for pr in ctx["github"].get(repo, {}).get("prs") or []}
+
+
+def pr_view(prs: dict, repo: str, number: int) -> dict:
+    """What a list shows about a pull request. It also works for one that the GitHub data does not hold."""
+    pr = prs.get((repo, number)) or {}
+    return {"repo": repo, "pr": number, "title": plain_title(pr.get("title", "")), "state": (pr.get("state") or "").lower(),
+            "href": pr.get("url") or (f"https://github.com/{OWNER}/{repo}/pull/{number}" if OWNER else "")}
+
+
+def events_of(ctx: dict, kind: str) -> list[dict]:
+    return [{**e, "day": local_day(e.get("at"), ctx["zone"])} for e in ctx["events"] if e.get("kind") == kind]
+
+
+def change_requests(ctx: dict) -> list[dict]:
+    """The changes that a person requested: the logged ones, and GitHub reviews on pull requests without a logged one."""
+    out = events_of(ctx, "change")
+    logged = {(e["repo"], e["pr"]) for e in out}
+    for key, pr in pr_index(ctx).items():
+        if key in logged:
+            continue
+        for review in pr.get("changeRequests") or []:
+            if review["by"] != MODEL_ACCOUNT:
+                first_line = next((line for line in review["text"].splitlines() if line.strip()), "")
+                out.append({"repo": key[0], "pr": key[1], "at": review["at"], "day": local_day(review["at"], ctx["zone"]),
+                            "reason": first_line or "Changes requested on GitHub, without a comment", "category": ""})
     return out
 
 
-def deploy_runs(ctx: dict, repo: str) -> list[dict]:
-    """Finished deploy runs for a repo, oldest first. Skipped and cancelled runs are left out."""
-    cutoff = ctx["now"] - dt.timedelta(days=ctx["windowDays"])
+# ---- errors -------------------------------------------------------------------
+ERROR_TYPES = (("review", "Review finding"), ("test", "Failed test"), ("check", "Failed PR check"),
+               ("change", "Change you requested"), ("escape", "Bug found after the merge"))
+# The rank of errors that occurred equally often, and why an error matters when nobody logged a reason.
+IMPORTANCE = {
+    "after_deploy": (0, "It was live in production."),
+    "user": (1, "It passed every check before the merge."),
+    "change": (2, "The checks and the reviewer missed it, so you had to find it."),
+    "blocker": (3, "A blocker: the change could not merge with it."),
+    "test": (4, "It broke behaviour that a test protects."),
+    "check": (4, "The pull request could not merge until it was fixed."),
+    "must-fix": (5, "The reviewer did not approve the change until it was fixed."),
+}
+
+
+def error_of(kind: str, day, title: str, *, repo="", file="", pattern="", why="", weight="", href="") -> dict:
+    rank, reason = IMPORTANCE[weight or kind]
+    return {"type": kind, "day": day, "title": title, "repo": repo, "where": " · ".join(filter(None, (repo, file))),
+            "pattern": pattern, "why": why or reason, "reasoned": bool(why), "rank": rank, "href": href}
+
+
+def all_errors(ctx: dict) -> list[dict]:
+    """Every error, from the issue log, GitHub and the events. Suggestions and minor findings are left out."""
+    prs = pr_index(ctx)
     out = []
-    for run in ctx["github"].get(repo, {}).get("runs") or []:
-        if run.get("workflowName") == CHECKS_WORKFLOW or run.get("status") != "completed":
-            continue
-        if run.get("conclusion") not in ("success", "failure", "timed_out", "startup_failure"):
-            continue
-        created = parse_ts(run.get("createdAt"))
-        if not created or created < cutoff:
-            continue
-        branch = run.get("headBranch")
-        if branch == (RELEASE or MAIN) or (branch == MAIN and created < RELEASE_START):
-            out.append(run)
-    return sorted(out, key=lambda r: r["createdAt"])
-
-
-def row(label, value, href=None) -> dict:
-    out = {"label": label, "value": str(value)}
-    if href:
-        out["href"] = href
-    return out
-
-
-def short(text: str, length: int = 60) -> str:
-    return text if len(text) <= length else text[: length - 1].rstrip() + "…"
-
-
-META = {
-    1: ("prs-waiting", "PRs that wait for you", "Delivery",
-        "Open pull requests that a person must merge: releases, sensitive files, and tasks with Reviewed by human or a size that a person reviews.",
-        "Shows what blocks delivery on you, oldest first."),
-    2: ("deploy-failure", "Deploy failure rate", "Delivery",
-        "Failed deploy runs divided by failed plus successful deploy runs, per repo. Skipped runs and pull request checks are left out.",
-        "A rising rate says releases are fragile."),
-    3: ("measurement-health", "Measurement health", "Quality",
-        "Merged PRs that have a logged review, the last logged issue and the last weekly report.",
-        "Tells you whether the other metrics have the data they need."),
-    4: ("escaped-defects", "Escaped defects", "Quality",
-        "Merged PRs that later caused an escape, split by who merged them.",
-        "Shows if bugs get past review, and under which merge route."),
-    5: ("policy-compliance", "Policy compliance", "Quality",
-        "Times the agent's account merged a PR that a person must merge: a release, sensitive files, or a task with Reviewed by human or a size that a person reviews.",
-        "Checks that the merge rules hold."),
-    6: ("lead-time", "Lead time to production", "Delivery",
-        "Median time from the first commit to the first successful deploy after the release that carried the PR.",
-        "Shows how long finished work waits before users get it."),
-    7: ("unreleased", "Unreleased work", "Delivery",
-        "Commits on the main branch that are not on the release branch yet, and the age of the oldest.",
-        "Shows work that is done but not shipped."),
-    8: ("recovery-time", "Recovery time", "Delivery",
-        "Time from the first failed deploy in a streak to the next successful deploy.",
-        "Shows how fast a broken deploy gets fixed."),
-    9: ("reviewer-gaps", "Reviewer gaps", "Quality",
-        "Test failures found on a PR or branch that the reviewer had already approved, by rule.",
-        "Shows which rules the reviewer misses."),
-    10: ("recurring-patterns", "Recurring patterns", "Quality",
-         "Issues grouped by pattern (or rule when no pattern): count, weeks seen and repos.",
-         "Shows the problems that keep coming back."),
-    11: ("fix-effectiveness", "Fix effectiveness", "Quality",
-         "Issues per 10 merged PRs before and after each logged fix.",
-         "Shows whether a fix reduced the problem."),
-    12: ("first-pass-checks", "First-pass checks", "Review and gate",
-         "Share of PRs whose first run of the checks workflow succeeded.",
-         "Shows how often work reaches review already clean."),
-    13: ("review-rounds", "Review rounds", "Review and gate",
-         "Median review rounds per PR and the share approved in round 1.",
-         "Shows the cost of review."),
-    14: ("gate-decisions", "Gate decisions", "Review and gate",
-         "Passes and stops with reasons. A wrong pass has a later escape. A needless stop was merged with the same head.",
-         "Shows if the gate is too loose or too strict."),
-    15: ("cycle-time", "PR cycle time", "Delivery",
-         "Median time from PR open to merge, for each account.",
-         "Shows how fast review and merge go."),
-    16: ("column-time", "Time per column", "Delivery",
-         "Median hours a task stays in each status (finished stays only).",
-         "Shows where tasks wait."),
-    17: ("wip", "Work in progress", "Delivery",
-         "Board tasks in todo, development or review, and how many have not changed for over 7 days.",
-         "Shows overload and stuck work."),
-    18: ("cost-per-task", "Cost per task", "Agents and cost",
-         "Tokens and minutes per task, by size and model.",
-         "Shows what each kind of task costs."),
-    19: ("pattern-results", "Pattern results", "Agents and cost",
-         "Per agent pattern: tasks, median tokens and minutes.",
-         "Compares agent patterns on cost."),
-    20: ("catch-stage", "Where defects are caught", "Quality",
-         "Counts of defects caught by lint, test, review, user and after deploy.",
-         "The earlier a defect is caught, the cheaper it is."),
-}
-
-
-def make(number: int, status: str, value, detail: str, n: int = 0, needs: str = "", rows=None, chart=None) -> dict:
-    mid, title, group, measures, useful = META[number]
-    return {"number": number, "id": mid, "title": title, "group": group, "status": status,
-            "value": value if status != "no_data" else None, "detail": detail, "n": n,
-            "measures": measures, "useful": useful, "needs": needs, "rows": (rows or [])[:8], "chart": chart or empty_chart(number)}
-
-
-def no_data(number: int, needs: str, detail: str = "No data yet.") -> dict:
-    return make(number, "no_data", None, detail, 0, needs)
-
-
-# ---- charts: static/charts.js draws these ---------------------------------------
-# bars: rows of {label, href, note, parts: [{series, value, tip}]}; parts are stacked.
-#   With share=True every bar is 100% wide, and the total stands beside it.
-# dots: rows of {label, note, median, points: [{value, tip, href}]}.
-# timeline: rows of {label, points: [{at, series, tip, href}]}.
-# dumbbell: rows of {label, note, before, after}.
-# A series is {label, tone}; the tone is main, second, third or bad.
-MAX_BARS = 12
-MEDIAN_MIN = 3
-STATUS_LABELS = {"backlog": "Backlog", "todo": "To do", "development": "In development", "review": "In review"}
-EMPTY_CHARTS = {
-    2: ("timeline", "date", REPOS), 4: ("bars", "count", tuple(MERGER_NAMES.values())), 6: ("bars", "seconds", ()),
-    8: ("dots", "seconds", REPOS), 11: ("dumbbell", "rate", ()),
-    13: ("bars", "count", ("1 round", "2 rounds", "3 or more")), 14: ("bars", "count", ("Pass", "Stop")),
-    15: ("dots", "seconds", tuple(MERGER_NAMES.values())), 16: ("dots", "seconds", tuple(STATUS_LABELS.values())),
-    18: ("dots", "tokens", SIZES), 19: ("dots", "tokens", ()),
-    20: ("bars", "count", ("Lint", "Test", "Review", "User", "After deploy")),
-}
-EMPTY_SERIES = {
-    4: (("No known escape", "main"), ("Caused an escape", "bad")),
-    11: (("Before the fix", "second"), ("After the fix", "main")),
-    14: (("No known problem", "main"), ("Needless stop", "second"), ("Wrong pass", "bad")),
-}
-
-
-def chart_of(kind: str, unit: str, question: str, rows: list, few: bool = False, **extra) -> dict:
-    return {"type": kind, "unit": unit, "question": question, "rows": rows, "few": few, **extra}
-
-
-def series(*pairs) -> list[dict]:
-    return [{"label": label, "tone": tone} for label, tone in pairs]
-
-
-def empty_chart(number: int) -> dict:
-    kind, unit, labels = EMPTY_CHARTS.get(number, ("bars", "count", ()))
-    return chart_of(kind, unit, "", [{"label": label} for label in labels], series=series(*EMPTY_SERIES.get(number, ())))
-
-
-def bar(label, values, href=None, note="", tip="") -> dict:
-    return {"label": str(label), "href": href, "note": note,
-            "parts": [{"series": i, "value": v, "tip": tip} for i, v in enumerate(values)]}
-
-
-def dots(label, points, note="") -> dict:
-    """points: (value, tip, href). A median needs at least 3 items."""
-    values = [p[0] for p in points]
-    return {"label": str(label), "note": note or f"n = {len(points)}",
-            "median": median(values) if len(values) >= MEDIAN_MIN else None,
-            "points": [{"value": v, "tip": tip, "href": href} for v, tip, href in points]}
-
-
-def run_url(repo: str, run: dict) -> str:
-    return f"https://github.com/{OWNER}/{repo}/actions/runs/{run['databaseId']}"
-
-
-def pr_name(pr: dict) -> str:
-    return f"{pr['repo']} #{pr['number']}"
-
-
-def sample_status(n: int, minimum: int) -> str:
-    return "ok" if n >= minimum else "partial"
-
-
-def m_prs_waiting(ctx):
-    sizes = board_sizes(ctx["board"])
-    human = board_human_prs(ctx["board"])
-    waiting = []
-    for pr in all_prs(ctx):
-        if pr.get("state") != "OPEN":
-            continue
-        reasons = []
-        if RELEASE and pr.get("base") == RELEASE:
-            reasons.append(f"into {RELEASE}")
-        size = pr_size(pr, sizes)
-        if size in HUMAN_SIZES:
-            reasons.append(size)
-        elif (pr["repo"], pr["number"]) in human:
-            reasons.append("reviewed by human")
-        if is_sensitive_pr(pr):
-            reasons.append("sensitive files")
-        if reasons:
-            created = parse_ts(pr.get("createdAt")) or ctx["now"]
-            waiting.append((created, pr, reasons))
-    waiting.sort(key=lambda item: item[0])
-    rows = [row(f"{p['repo']} #{p['number']} {short(p['title'], 40)} ({', '.join(r)})",
-                fmt_seconds((ctx["now"] - c).total_seconds()), p["url"]) for c, p, r in waiting]
-    if not waiting:
-        return make(1, "ok", "0", "No open PR waits for you.", 0)
-    oldest = fmt_seconds((ctx["now"] - waiting[0][0]).total_seconds())
-    return make(1, "ok", str(len(waiting)), f"Oldest has waited {oldest}.", len(waiting), rows=rows,
-                chart=chart_of("bars", "seconds", "How long has each PR waited?",
-                               [bar(pr_name(p), [(ctx["now"] - c).total_seconds()], p["url"], tip=f"{short(p['title'])} ({', '.join(why)})")
-                                for c, p, why in waiting[:MAX_BARS]], line={"value": 86400, "label": "1 day"}))
-
-
-def _deploy_counts(ctx):
-    per_repo = {}
-    for repo in ctx["repos"]:
-        runs = deploy_runs(ctx, repo)
-        failed = sum(1 for r in runs if r["conclusion"] != "success")
-        per_repo[repo] = (failed, len(runs))
-    return per_repo
-
-
-def m_deploy_failure(ctx):
-    per_repo = _deploy_counts(ctx)
-    failed = sum(f for f, _ in per_repo.values())
-    total = sum(t for _, t in per_repo.values())
-    if not total:
-        return no_data(2, "At least one finished deploy run in the last 90 days.")
-    rows = [row(repo, f"{pct(f, t)} ({f} of {t})") for repo, (f, t) in per_repo.items() if t]
-    lanes = [{"label": repo, "points": [
-        {"at": run["createdAt"], "series": 0 if run["conclusion"] == "success" else 1, "href": run_url(repo, run),
-         "tip": f"{repo}: {run['conclusion']}"} for run in deploy_runs(ctx, repo)]} for repo in ctx["repos"]]
-    chart = chart_of("timeline", "date", "When did deploys fail, and do the failures cluster?", lanes,
-                     series=series(("Succeeded", "main"), ("Failed", "bad")), until=iso(ctx["now"]))
-    return make(2, "ok", pct(failed, total), f"{failed} of {total} deploy runs failed.", total, rows=rows, chart=chart)
-
-
-def m_measurement_health(ctx):
-    merged = merged_task_prs(ctx)
-    reviewed = {(e.get("repo"), e.get("pr")) for e in ctx["events"] if e.get("kind") == "review"}
-    with_review = sum(1 for p in merged if (p["repo"], p["number"]) in reviewed)
-    issues = [parse_ts(i.get("date")) for i in ctx["issues"]]
-    issues = [d for d in issues if d]
-    last_issue = max(issues).date().isoformat() if issues else "none logged"
-    report = ctx.get("weeklyReport") or "no report yet"
-    rows = [row("Last logged issue", last_issue), row("Last weekly report", report)]
-    if not merged:
-        return no_data(3, "Merged PRs in the last 90 days.")
-    needs = "" if reviewed else "Review events (kind=review) posted to /api/events after each review."
-    detail = f"{with_review} of {len(merged)} merged PRs have a review event."
-    bars = []
-    for repo in ctx["repos"]:
-        mine = [p for p in merged if p["repo"] == repo]
-        done = sum(1 for p in mine if (repo, p["number"]) in reviewed)
-        bars.append(bar(repo, [done, len(mine) - done], note=f"{done} of {len(mine)}"))
-    chart = chart_of("bars", "count", "How many merged PRs have review data?", bars,
-                     series=series(("With a review event", "main"), ("Without", "second")))
-    return make(3, "partial" if needs else "ok", pct(with_review, len(merged)), detail, len(merged), needs, rows, chart)
-
-
-def m_escaped_defects(ctx):
-    escapes = [e for e in ctx["events"] if e.get("kind") == "escape"]
-    if not escapes:
-        return no_data(4, "Escape events (kind=escape) with repo and causedByPr when a defect reaches the user or production.")
-    merged = merged_task_prs(ctx)
-    by_key = {(p["repo"], p["number"]): p for p in merged}
-    caused = {(e.get("repo"), e.get("causedByPr")) for e in escapes}
-    totals: dict = {}
-    escaped: dict = {}
-    for pr in merged:
-        name = merger_name(pr.get("mergedBy"))
-        totals[name] = totals.get(name, 0) + 1
-        if (pr["repo"], pr["number"]) in caused:
-            escaped[name] = escaped.get(name, 0) + 1
-    hits = sum(escaped.values())
-    unknown = sum(1 for k in caused if k not in by_key)
-    rows = [row(name, f"{pct(escaped.get(name, 0), t)} ({escaped.get(name, 0)} of {t})") for name, t in totals.items()]
-    detail = f"{hits} of {len(merged)} merged PRs caused an escape."
-    if unknown:
-        detail += f" {unknown} escape(s) point to a PR outside the window."
-    chart = chart_of("bars", "count", "Under which merge route do bugs get through?",
-                     [bar(name, [t - escaped.get(name, 0), escaped.get(name, 0)], note=f"{escaped.get(name, 0)} of {t}")
-                      for name, t in totals.items()], series=series(*EMPTY_SERIES[4]))
-    return make(4, "ok", pct(hits, len(merged)), detail, len(merged), rows=rows, chart=chart)
-
-
-def m_policy_compliance(ctx):
-    if not MODEL_ACCOUNT:
-        return no_data(5, "The setting modelAccount: the GitHub account that your agent merges with.")
-    sizes = board_sizes(ctx["board"])
-    human = board_human_prs(ctx["board"])
-    bad = []
-    seen = 0
-    for pr in all_prs(ctx):
-        merged = parse_ts(pr.get("mergedAt"))
-        if not merged or merged < POLICY_START or pr.get("mergedBy") != MODEL_ACCOUNT:
-            continue
-        seen += 1
-        reasons = []
-        if RELEASE and pr.get("base") == RELEASE:
-            reasons.append(RELEASE)
-        size = pr_size(pr, sizes)
-        new_rules = merged >= HUMAN_REVIEW_START
-        if size == "large" or (new_rules and size in HUMAN_SIZES):
-            reasons.append(size)
-        elif new_rules and (pr["repo"], pr["number"]) in human:
-            reasons.append("reviewed by human")
-        if is_sensitive_pr(pr):
-            reasons.append("sensitive files")
-        if reasons:
-            bad.append((pr, reasons))
-    rows = [row(f"{p['repo']} #{p['number']} ({', '.join(r)})", p["mergedAt"][:10], p["url"]) for p, r in bad]
-    needs = "Approval and ruleset bypass data are not visible; size is unknown for PRs without a board task."
-    return make(5, "partial", str(len(bad)), f"{len(bad)} violation(s) in {seen} merges by {MODEL_NAME}{since_text(POLICY_START)}.", seen, needs, rows,
-                chart_of("bars", "count", f"How many merges by {MODEL_NAME} broke a merge rule?",
-                         [bar(f"Merges by {MODEL_NAME}", [seen - len(bad), len(bad)], note=f"{len(bad)} of {seen}")],
-                         series=series(("Within the rules", "main"), ("Violation", "bad"))))
-
-
-def release_for(pr: dict, releases: list[dict]):
-    """The release PR that carried a PR of the main branch, or None."""
-    for rel in releases:
-        if pr.get("mergeOid") and pr["mergeOid"] in rel.get("commitOids", []):
-            return rel
-    merged = parse_ts(pr.get("mergedAt"))
-    later = [r for r in releases if parse_ts(r.get("mergedAt")) and parse_ts(r["mergedAt"]) >= merged]
-    return min(later, key=lambda r: r["mergedAt"]) if later else None
-
-
-def lead_time_samples(ctx: dict) -> list[dict]:
-    samples = []
-    for repo in ctx["repos"]:
-        data = ctx["github"].get(repo, {})
-        prs = data.get("prs") or []
-        releases = [p for p in prs if RELEASE and p.get("base") == RELEASE and p.get("mergedAt")]
-        deploys = [r for r in deploy_runs(ctx, repo) if r["conclusion"] == "success" and r["headBranch"] == RELEASE]
-        for pr in prs:
-            merged = parse_ts(pr.get("mergedAt"))
-            if pr.get("base") != MAIN or not merged or merged < RELEASE_START:
-                continue
-            start = parse_ts(pr.get("firstCommitAt")) or parse_ts(pr.get("createdAt"))
-            rel = release_for(pr, releases)
-            rel_at = parse_ts(rel["mergedAt"]) if rel else None
-            if not rel_at:
-                continue
-            after = [d for d in deploys if parse_ts(d["createdAt"]) >= rel_at - dt.timedelta(seconds=60)]
-            if not after:
-                continue
-            done = parse_ts(after[0]["updatedAt"])
-            samples.append({"repo": repo, "pr": pr, "total": (done - start).total_seconds(),
-                            "open": (merged - start).total_seconds(),
-                            "wait": max(0.0, (rel_at - merged).total_seconds()),
-                            "deploy": max(0.0, (done - rel_at).total_seconds())})
-    return samples
-
-
-def m_lead_time(ctx):
-    samples = lead_time_samples(ctx)
-    if not samples:
-        return no_data(6, f"The setting releaseBranch, and a PR merged into {MAIN}{since_text(RELEASE_START)} that a release PR and a successful deploy shipped.")
-    rows = [row("PR open (first commit to merge)", fmt_seconds(median(s["open"] for s in samples))),
-            row("Wait for release (merge to release merge)", fmt_seconds(median(s["wait"] for s in samples))),
-            row("Deploy (release merge to deploy done)", fmt_seconds(median(s["deploy"] for s in samples)))]
-    rows += [row(f"{s['repo']} #{s['pr']['number']}", fmt_seconds(s["total"]), s["pr"]["url"])
-             for s in sorted(samples, key=lambda s: -s["total"])[:5]]
-    return make(6, sample_status(len(samples), 5), fmt_seconds(median(s["total"] for s in samples)),
-                f"Median of {len(samples)} PRs merged to {MAIN}{since_text(RELEASE_START)}.", len(samples),
-                "" if len(samples) >= 5 else "At least 5 released PRs for a stable median.", rows,
-                chart_of("bars", "seconds", "Which step takes the most time in each PR? Slowest PR first.",
-                         [bar(pr_name(s["pr"]), [s["open"], s["wait"], s["deploy"]], s["pr"]["url"])
-                          for s in sorted(samples, key=lambda s: -s["total"])[:MAX_BARS]], len(samples) < 5,
-                         share=True, series=series(("PR open", "main"), ("Wait for release", "second"), ("Deploy", "third"))))
-
-
-def m_unreleased(ctx):
-    if not RELEASE:
-        return no_data(7, "The setting releaseBranch: the branch that deploys.")
-    rows, lanes = [], []
-    total = 0
-    oldest = None
-    for repo in ctx["repos"]:
-        comp = ctx["github"].get(repo, {}).get("compare")
-        if comp is None:
-            rows.append(row(repo, "unavailable"))
-            lanes.append(dots(repo, [], "unavailable"))
-            continue
-        ahead = comp.get("ahead", 0)
-        dates = sorted(d for d in (parse_ts(x) for x in comp.get("dates", [])) if d)
-        total += ahead
-        lanes.append({**dots(repo, [((ctx["now"] - d).total_seconds(), f"{repo}: commit of {d.date()}", None) for d in dates],
-                             f"{ahead} commits"), "median": None})
-        age = (ctx["now"] - dates[0]).total_seconds() if dates else None
-        if dates and (oldest is None or dates[0] < oldest):
-            oldest = dates[0]
-        rows.append(row(repo, f"{ahead} commits, oldest {fmt_seconds(age)}" if ahead else "0 commits"))
-    detail = f"Oldest unreleased commit is {fmt_seconds((ctx['now'] - oldest).total_seconds())} old." if oldest else f"Everything on {MAIN} is on {RELEASE}."
-    return make(7, "ok", f"{total} commits", detail, total, rows=rows,
-                chart=chart_of("dots", "seconds", "How old is each commit that is not live yet?", lanes))
-
-
-def recovery_samples(ctx: dict) -> tuple[list[tuple[str, float]], list[str]]:
-    done, open_streaks = [], []
-    for repo in ctx["repos"]:
-        start = None
-        for run in deploy_runs(ctx, repo):
-            if run["conclusion"] != "success":
-                start = start or parse_ts(run["createdAt"])
-            elif start:
-                done.append((repo, (parse_ts(run["updatedAt"]) - start).total_seconds()))
-                start = None
-        if start:
-            open_streaks.append(repo)
-    return done, open_streaks
-
-
-def m_recovery_time(ctx):
-    done, still_open = recovery_samples(ctx)
-    runs = sum(len(deploy_runs(ctx, r)) for r in ctx["repos"])
-    if not runs:
-        return no_data(8, "At least one finished deploy run in the last 90 days.")
-    if not done and not still_open:
-        return make(8, "ok", "No failures", f"No failed deploy in {runs} runs.", runs)
-    detail = f"{len(done)} recovered failure streak(s)."
-    if still_open:
-        detail += f" Still failing: {', '.join(still_open)}."
-    if not done:
-        return make(8, "partial", "Not recovered", detail, 0, "A successful deploy after a failure.")
-    rows = [row("Median", fmt_seconds(median(s for _, s in done))),
-            row("Worst", fmt_seconds(max(s for _, s in done)))]
-    for repo in ctx["repos"]:
-        mine = [s for r, s in done if r == repo]
-        if mine:
-            rows.append(row(repo, f"median {fmt_seconds(median(mine))} ({len(mine)})"))
-    return make(8, sample_status(len(done), 3), fmt_seconds(median(s for _, s in done)), detail, len(done),
-                "" if len(done) >= 3 else "At least 3 recovered failures for a stable median.", rows,
-                chart_of("dots", "seconds", "How long did each broken deploy stay broken?",
-                         [dots(repo, [(s, f"{repo}: one failure streak", None) for name, s in done if name == repo],
-                               "still failing" if repo in still_open else "") for repo in ctx["repos"]], len(done) < 3))
-
-
-def approved_prs(ctx: dict) -> set:
-    return {(e.get("repo"), e.get("pr")) for e in ctx["events"]
-            if e.get("kind") == "review" and e.get("verdict") == "approved"}
-
-
-def m_reviewer_gaps(ctx):
-    tests = [i for i in ctx["issues"] if i.get("source") == "test"]
-    approved = approved_prs(ctx)
-    if not ctx["issues"] or not approved:
-        return no_data(9, "Archived issues (issues.jsonl) plus review events with verdict approved.")
-    branch_to_pr = {(p["repo"], p["head"]): p["number"] for p in all_prs(ctx)}
-    by_rule: dict = {}
-    hits = 0
-    for issue in tests:
-        repo = issue.get("repo")
-        number = issue.get("pr")
-        if not _is_int(number):
-            number = branch_to_pr.get((repo, issue.get("branch")))
-        if (repo, number) in approved:
-            hits += 1
-            rule = issue.get("rule") or "no rule"
-            by_rule[rule] = by_rule.get(rule, 0) + 1
-    rows = [row(rule, count) for rule, count in sorted(by_rule.items(), key=lambda kv: -kv[1])]
-    return make(9, "ok", str(hits), f"{hits} of {len(tests)} test failures hit an approved PR.", len(tests), rows=rows,
-                chart=chart_of("bars", "count", "Which rules does the reviewer miss?",
-                               [bar(short(rule), [count]) for rule, count in sorted(by_rule.items(), key=lambda kv: -kv[1])[:MAX_BARS]]))
-
-
-def m_recurring_patterns(ctx):
-    if not ctx["issues"]:
-        return no_data(10, "Archived issues (issues.jsonl from the weekly code review).")
-    groups: dict = {}
     for issue in ctx["issues"]:
-        key = issue.get("pattern") or issue.get("rule") or "no rule"
-        g = groups.setdefault(key, {"count": 0, "weeks": set(), "repos": set()})
-        g["count"] += 1
-        date = parse_ts(issue.get("date"))
-        if date:
-            year, week, _ = date.isocalendar()
-            g["weeks"].add((year, week))
-        if issue.get("repo"):
-            g["repos"].add(issue["repo"])
-    ordered = sorted(groups.items(), key=lambda kv: (-kv[1]["count"], kv[0]))
-    rows = [row(short(k), f"{g['count']}x, {len(g['weeks'])} week(s), {len(g['repos'])} repo(s)") for k, g in ordered]
-    top = ordered[0]
-    return make(10, "ok", str(len(groups)), f"{len(ctx['issues'])} issues in {len(groups)} groups. Top: {short(top[0], 40)} ({top[1]['count']}x).",
-                len(ctx["issues"]), rows=rows,
-                chart=chart_of("bars", "count", "Which problem repeats most?",
-                               [bar(short(k), [g["count"]], tip=f"{len(g['weeks'])} week(s), {len(g['repos'])} repo(s)")
-                                for k, g in ordered[:MAX_BARS]]))
-
-
-def m_fix_effectiveness(ctx):
-    fixes = [e for e in ctx["events"] if e.get("kind") == "fix"]
-    if not fixes:
-        return no_data(11, "Fix events (kind=fix) with pattern and level whenever a fix is made.")
-    merged = [parse_ts(p["mergedAt"]) for p in merged_task_prs(ctx)]
-    rows, pairs, small = [], [], False
-    for fix in fixes:
-        at = parse_ts(fix.get("at"))
-        if not at:
+        kind = "test" if issue.get("source") == "test" else "review"
+        severity = issue.get("severity")
+        if kind == "review" and severity not in ("blocker", "must-fix"):
             continue
-        matching = [parse_ts(i.get("date")) for i in ctx["issues"]
-                    if (i.get("pattern") or i.get("rule")) == fix.get("pattern")]
-        matching = [d for d in matching if d]
-        before_i, after_i = sum(1 for d in matching if d < at), sum(1 for d in matching if d >= at)
-        before_p, after_p = sum(1 for d in merged if d < at), sum(1 for d in merged if d >= at)
-        if after_p < 10:
-            small = True
-
-        def rate(count, prs):
-            return f"{10 * count / prs:.1f}" if prs else "n/a"
-
-        pairs.append({"label": short(str(fix.get("pattern"))), "note": f"{after_p} PRs after",
-                      "before": 10 * before_i / before_p if before_p else None,
-                      "after": 10 * after_i / after_p if after_p else None})
-        rows.append(row(f"{fix.get('pattern')} ({fix.get('level')}), {at.date()}",
-                        f"{rate(before_i, before_p)} -> {rate(after_i, after_p)} ({after_p} PRs after)"))
-    needs = "At least 10 merged PRs after a fix for a fair comparison." if small else ""
-    return make(11, "partial" if small else "ok", str(len(fixes)), f"{len(fixes)} fix(es). Values are issues per 10 merged PRs, before -> after.",
-                len(fixes), needs, rows,
-                chart_of("dumbbell", "rate", "Did issues per 10 merged PRs go down after the fix?", pairs[:MAX_BARS], small,
-                         series=series(*EMPTY_SERIES[11])))
-
-
-def first_checks(ctx: dict) -> list[tuple[dict, str]]:
-    out = []
+        out.append(error_of(kind, local_day(issue.get("date"), ctx["zone"]), issue.get("issue") or "No description",
+                            repo=issue.get("repo") or "", file=issue.get("file") or "", pattern=issue.get("pattern") or "",
+                            why=issue.get("why") or "", weight="" if kind == "test" else severity))
     for repo in ctx["repos"]:
-        data = ctx["github"].get(repo, {})
-        runs = [r for r in data.get("runs") or [] if r.get("workflowName") == CHECKS_WORKFLOW
-                and r.get("event") == "pull_request" and r.get("status") == "completed"]
-        for pr in data.get("prs") or []:
-            opened = parse_ts(pr.get("createdAt"))
-            mine = [r for r in runs if r.get("headBranch") == pr.get("head") and opened
-                    and parse_ts(r["createdAt"]) >= opened - dt.timedelta(minutes=10)]
-            if mine:
-                first = min(mine, key=lambda r: r["createdAt"])
-                if first.get("conclusion") in ("success", "failure", "timed_out"):
-                    out.append((pr, first["conclusion"]))
+        for run in ctx["github"].get(repo, {}).get("checks") or []:
+            title = f"{run.get('step') or 'Pull request checks'} failed"
+            out.append(error_of("check", local_day(run["createdAt"], ctx["zone"]), title, repo=repo,
+                                file=run["branch"], pattern=title, href=run["url"]))
+    for change in change_requests(ctx):
+        view = pr_view(prs, change["repo"], change["pr"])
+        out.append(error_of("change", change["day"], change["reason"], repo=change["repo"],
+                            file=change.get("file") or f"PR {change['pr']}", pattern=change.get("pattern") or "",
+                            why=change.get("why") or "", href=view["href"]))
+    for escape in events_of(ctx, "escape"):
+        view = pr_view(prs, escape["repo"], escape["causedByPr"])
+        title = escape.get("issue") or f"A bug from PR {escape['causedByPr']}" + (f": {view['title']}" if view["title"] else "")
+        out.append(error_of("escape", escape["day"], title, repo=escape["repo"],
+                            file=escape.get("file") or f"PR {escape['causedByPr']}", pattern=escape.get("pattern") or "",
+                            why=escape.get("why") or "", weight=escape.get("stage") or "user", href=view["href"]))
     return out
 
 
-def m_first_pass_checks(ctx):
-    firsts = first_checks(ctx)
-    if not firsts:
-        return no_data(12, "The setting checksWorkflow: the name of the workflow that checks your PRs, and a finished run of it.")
-    ok = sum(1 for _, c in firsts if c == "success")
-    rows, bars = [], []
-    for repo in ctx["repos"]:
-        mine = [c for p, c in firsts if p["repo"] == repo]
-        passed = mine.count("success")
-        bars.append(bar(repo, [passed, len(mine) - passed], note=f"{passed} of {len(mine)}" if mine else "no runs"))
-        if mine:
-            good = sum(1 for c in mine if c == "success")
-            rows.append(row(repo, f"{pct(good, len(mine))} ({good} of {len(mine)})"))
-    return make(12, sample_status(len(firsts), 5), pct(ok, len(firsts)), f"{ok} of {len(firsts)} first check runs passed.",
-                len(firsts), "" if len(firsts) >= 5 else "At least 5 PRs with a check run.", rows,
-                chart_of("bars", "count", "How many PRs passed their first check run?", bars, len(firsts) < 5,
-                         series=series(("Passed", "main"), ("Failed", "bad"))))
-
-
-def review_rounds(ctx: dict) -> dict:
-    prs: dict = {}
-    for e in ctx["events"]:
-        if e.get("kind") == "review":
-            prs.setdefault((e["repo"], e["pr"]), []).append(e)
-    return prs
-
-
-def m_review_rounds(ctx):
-    prs = review_rounds(ctx)
-    if not prs:
-        return no_data(13, "Review events (kind=review) with repo, pr, round and verdict after each review.")
-    rounds = [max(e.get("round", 1) for e in evs) for evs in prs.values()]
-    first_ok = sum(1 for evs in prs.values()
-                   if any(e.get("round") == 1 and e.get("verdict") == "approved" for e in evs))
-    med = median(rounds)
-    rows = [row("PRs reviewed", len(prs)), row("Most rounds on one PR", max(rounds))]
-    return make(13, sample_status(len(prs), 5), f"{med:g} rounds", f"{first_ok} of {len(prs)} PRs approved in round 1 ({pct(first_ok, len(prs))}).",
-                len(prs), "" if len(prs) >= 5 else "At least 5 reviewed PRs.", rows,
-                chart_of("bars", "count", "How many review rounds did each PR need so far?",
-                         [bar("1 round", [sum(1 for x in rounds if x == 1)]), bar("2 rounds", [sum(1 for x in rounds if x == 2)]),
-                          bar("3 or more", [sum(1 for x in rounds if x >= 3)])], len(prs) < 5))
-
-
-def m_gate_decisions(ctx):
-    gates = [e for e in ctx["events"] if e.get("kind") == "gate"]
-    if not gates:
-        return no_data(14, "Gate events (kind=gate) with repo, pr, decision and reason at every gate.")
-    sizes = board_sizes(ctx["board"])
-    by_key = {(p["repo"], p["number"]): p for p in all_prs(ctx)}
-    caused = {(e.get("repo"), e.get("causedByPr")) for e in ctx["events"] if e.get("kind") == "escape"}
-    passes = [g for g in gates if g.get("decision") == "pass"]
-    stops = [g for g in gates if g.get("decision") == "stop"]
-    wrong = sum(1 for g in passes if (g["repo"], g["pr"]) in caused)
-    needless_normal = needless_large = 0
-    for g in stops:
-        pr = by_key.get((g["repo"], g["pr"]))
-        if pr and pr.get("mergedAt") and g.get("sha") and g["sha"] == pr.get("headSha"):
-            special = (g.get("size") or pr_size(pr, sizes)) in HUMAN_SIZES or is_sensitive_pr(pr)
-            if special:
-                needless_large += 1
-            else:
-                needless_normal += 1
-    reasons: dict = {}
-    for g in gates:
-        key = f"{g['decision']}: {g.get('reason') or 'no reason'}"
-        reasons[key] = reasons.get(key, 0) + 1
-    rows = [row("Wrong passes (later escape)", f"{wrong} of {len(passes)}"),
-            row("Needless stops", f"{needless_normal} of {len(stops)}"),
-            row("Needless stops (sensitive, or a size that a person reviews)", f"{needless_large} of {len(stops)}")]
-    rows += [row(short(k), c) for k, c in sorted(reasons.items(), key=lambda kv: -kv[1])]
-    return make(14, "ok", f"{len(passes)} pass / {len(stops)} stop", f"{len(gates)} gate decisions.", len(gates), rows=rows,
-                chart=chart_of("bars", "count", "Is the gate too loose or too strict?",
-                               [bar("Pass", [len(passes) - wrong, 0, wrong], note=str(len(passes))),
-                                bar("Stop", [len(stops) - needless_normal, needless_normal, 0], note=str(len(stops)))],
-                               series=series(*EMPTY_SERIES[14])))
-
-
-def m_cycle_time(ctx):
+def ranked_errors(errors: list[dict]) -> list[dict]:
+    """One line per kind of error: most occurrences first, then the most important, then the newest."""
     groups: dict = {}
-    points: dict = {}
-    for pr in merged_task_prs(ctx):
-        opened, merged = parse_ts(pr.get("createdAt")), parse_ts(pr.get("mergedAt"))
-        if opened and merged and merged >= opened:
-            seconds = (merged - opened).total_seconds()
-            groups.setdefault(merger_name(pr.get("mergedBy")), []).append(seconds)
-            points.setdefault(merger_name(pr.get("mergedBy")), []).append((seconds, pr_name(pr), pr.get("url")))
-    allv = [v for vs in groups.values() for v in vs]
-    if not allv:
-        return no_data(15, "Merged PRs in the last 90 days.")
-    rows = [row(name, f"{fmt_seconds(median(vs))} median ({len(vs)} PRs)") for name, vs in groups.items()]
-    return make(15, sample_status(len(allv), 5), fmt_seconds(median(allv)), f"Median of {len(allv)} merged PRs (not release PRs).",
-                len(allv), "" if len(allv) >= 5 else "At least 5 merged PRs.", rows,
-                chart_of("dots", "seconds", "How long was each PR open before its merge?",
-                         [dots(name, found) for name, found in points.items()], len(allv) < 5))
+    for error in errors:
+        groups.setdefault((error["pattern"] or error["title"]).strip().casefold(), []).append(error)
+    labels = dict(ERROR_TYPES)
+    lines = []
+    for group in groups.values():
+        group.sort(key=lambda e: (e["rank"], not e["reasoned"], -e["day"].toordinal()))
+        top = group[0]
+        places = list(dict.fromkeys(e["where"] for e in group if e["where"]))
+        lines.append({"count": len(group), "title": top["title"], "where": places[:3], "more": max(0, len(places) - 3),
+                      "why": top["why"], "type": labels[top["type"]], "href": top["href"], "rank": top["rank"],
+                      "newest": max(e["day"] for e in group).toordinal()})
+    lines.sort(key=lambda line: (-line["count"], line["rank"], -line["newest"]))
+    return [{k: v for k, v in line.items() if k not in ("rank", "newest")} for line in lines]
 
 
-def column_durations(history: list[dict], now: dt.datetime) -> dict:
-    """{status: [seconds, ...]} for stays that ended with a later status change."""
-    by_task: dict = {}
-    for ev in history:
-        if parse_ts(ev.get("at")) and ev.get("taskId"):
-            by_task.setdefault(ev["taskId"], []).append(ev)
+def recording_starts(ctx: dict, errors: list[dict]) -> dict:
+    """The week from which each kind of record counts, so that a week before it shows "not recorded" and never 0.
+
+    `recordedFrom` in the settings says it. Without that, it is the week of the first record.
+    """
+    days: dict = {}
+    for error in errors:
+        days.setdefault(error["type"], []).append(error["day"])
+    days["gate"] = [e["day"] for e in events_of(ctx, "gate")]
+    days["retro"] = [e["day"] for e in events_of(ctx, "retro")]
+    starts = {}
+    for kind in (*dict(ERROR_TYPES), "gate", "retro"):
+        found = [day for day in days.get(kind, []) if day]
+        first = local_day(ctx["recordedFrom"].get(kind)) or (min(found) if found else None)
+        starts[kind] = week_of(first) if first else None
+    # A week has an error total once reviews or tests are recorded.
+    starts["errors"] = min((starts[k] for k in ("review", "test") if starts[k]), default=None)
+    return starts
+
+
+def recorded_weeks(weeks, start) -> set:
+    return {week for week in weeks if start and week >= start}
+
+
+def ratio(part: int, whole: int) -> float | None:
+    return round(part / whole, 3) if whole else None
+
+
+# ---- one report per period -----------------------------------------------------
+def errors_tab(data: dict, weeks: set) -> dict:
+    starts = data["starts"]
+    counted = recorded_weeks(weeks, starts["errors"])
+    errors, commits = in_weeks(data["errors"], counted), in_weeks(data["commits"], counted)
+    types = Counter(e["type"] for e in errors)
+    by_repo, commits_by_repo = Counter(e["repo"] for e in errors), Counter(c["repo"] for c in commits)
+    others = sorted(set(by_repo) - set(data["repos"]) - {""})
+    return {
+        "recorded": bool(counted), "errors": len(errors), "commits": len(commits), "perCommit": ratio(len(errors), len(commits)),
+        "list": ranked_errors(errors),
+        "types": [{"label": label, "count": types[kind] if recorded_weeks(weeks, starts[kind]) else None} for kind, label in ERROR_TYPES],
+        "repos": [{"label": repo, "errors": by_repo[repo], "commits": commits_by_repo[repo]} for repo in (*data["repos"], *others)],
+    }
+
+
+def auto_decisions(data: dict, weeks: set) -> dict:
+    """{(repo, number): the decision} for the pull requests that were marked for auto-merge. A stop wins."""
     out: dict = {}
-    for events in by_task.values():
-        events.sort(key=lambda e: parse_ts(e["at"]))
-        for current, nxt in zip(events, events[1:]):
-            status = current.get("to")
-            if status in ("done", "archived", None):
-                continue
-            seconds = (parse_ts(nxt["at"]) - parse_ts(current["at"])).total_seconds()
-            if seconds >= 0:
-                out.setdefault(status, []).append(seconds)
+    for event in in_weeks(data["gates"], weeks):
+        marked = event.get("marked") or ("auto" if event["decision"] == "pass" or event.get("size") in AUTO_SIZES else "human")
+        if marked != "auto" or event["decision"] == "not_ready":
+            continue
+        key = (event["repo"], event["pr"])
+        if key not in out or event["decision"] == "stop":
+            out[key] = event
     return out
 
 
-def m_column_time(ctx):
-    durations = column_durations(ctx["history"], ctx["now"])
-    if not durations:
-        return no_data(16, "status-history.jsonl, written by the server on every status change (starts now; needs finished stays).")
-    order = ["backlog", "todo", "development", "review"]
-    names = [s for s in order if s in durations] + [s for s in durations if s not in order]
-    rows = [row(s, f"{fmt_seconds(median(durations[s]))} ({len(durations[s])} stays)") for s in names]
-    longest = max(names, key=lambda s: median(durations[s]))
-    n = sum(len(v) for v in durations.values())
-    return make(16, sample_status(n, 10), f"{longest}: {fmt_seconds(median(durations[longest]))}",
-                f"Longest median stay. {n} finished stays.", n, "" if n >= 10 else "At least 10 finished stays.", rows,
-                chart_of("dots", "seconds", "In which column do tasks wait longest?",
-                         [dots(STATUS_LABELS.get(s, s), [(v, "one finished stay", None) for v in durations[s]]) for s in names], n < 10))
+def merge_tab(data: dict, weeks: set) -> dict:
+    decisions = auto_decisions(data, weeks)
+    stopped = [e for e in decisions.values() if e["decision"] == "stop"]
+    stopped.sort(key=lambda e: e["at"], reverse=True)
+    reviewed = [t for t in in_weeks(data["closed"], recorded_weeks(weeks, data["starts"]["change"])) if t.get("reviewedBy") == "human"]
+    repos = []
+    for repo in data["repos"]:
+        marked = [e for key, e in decisions.items() if key[0] == repo]
+        human = [t for t in reviewed if t.get("repo") == repo]
+        repos.append({"label": repo, "marked": len(marked), "merged": sum(e["decision"] == "pass" for e in marked),
+                      "human": len(human), "changed": sum(data["was_changed"](t) for t in human)})
+    return {
+        "recorded": bool(recorded_weeks(weeks, data["starts"]["gate"])),
+        "changesRecorded": bool(recorded_weeks(weeks, data["starts"]["change"])),
+        "merged": len(decisions) - len(stopped), "stopped": len(stopped),
+        "list": [{**pr_view(data["prs"], e["repo"], e["pr"]), "reason": e.get("reason") or "No reason logged"} for e in stopped],
+        "repos": repos,
+    }
 
 
-def m_wip(ctx):
-    active = [t for t in ctx["board"].get("tasks", []) if t.get("status") in ("todo", "development", "review")]
-    cutoff = ctx["now"] - dt.timedelta(days=STALE_DAYS)
-    per_repo: dict = {}
-    per_status = {"todo": [0, 0], "development": [0, 0], "review": [0, 0]}
-    stale_total = 0
-    for task in active:
-        repo = task.get("repo") or "no repo"
-        entry = per_repo.setdefault(repo, [0, 0])
-        entry[0] += 1
-        updated = parse_ts(task.get("updatedAt"))
-        stale = bool(updated and updated < cutoff)
-        per_status[task["status"]][int(stale)] += 1
-        if stale:
-            entry[1] += 1
-            stale_total += 1
-    rows = [row(repo, f"{c} tasks, {s} stale") for repo, (c, s) in sorted(per_repo.items(), key=lambda kv: -kv[1][0])]
-    return make(17, "ok", str(len(active)), f"{stale_total} stale (no change for over {STALE_DAYS} days).", len(active), rows=rows,
-                chart=chart_of("bars", "count", "In which column does work pile up, and is it stale?",
-                               [bar(STATUS_LABELS[s], counts, note=f"{sum(counts)}, {counts[1]} stale") for s, counts in per_status.items()],
-                               series=series(("Active", "main"), (f"Stale (over {STALE_DAYS} days)", "second"))))
+def rejected_branches(ctx: dict) -> set:
+    """(repo, number) of each pull request whose branch has a finding that blocked the merge."""
+    by_branch = {(repo, pr["head"]): number for (repo, number), pr in pr_index(ctx).items() if pr["head"]}
+    found = {(i.get("repo"), i.get("branch")) for i in ctx["issues"]
+             if i.get("source") != "test" and i.get("severity") in ("blocker", "must-fix")}
+    return {(key[0], by_branch[key]) for key in found if key in by_branch}
 
 
-def run_groups(ctx: dict) -> dict:
-    """{task key: {tokens, minutes, size, model, pattern}} summed from run events."""
-    sizes = board_sizes(ctx["board"])
-    tasks: dict = {}
-    for e in ctx["events"]:
-        if e.get("kind") != "run":
+def review_loops(data: dict, weeks: set) -> list[dict]:
+    """Per pull request that passed its review: how many reviews it needed. Each rejection adds a loop.
+
+    A blocking finding proves one rejection, also when nobody logged the verdict.
+    """
+    rejected: Counter = Counter((c["repo"], c["pr"]) for c in data["changes"])
+    passed: dict = {}
+    rounds: Counter = Counter()
+    for event in data["reviews"] + data["gates"]:
+        if not event["day"]:
             continue
-        key = e.get("taskId") or (e.get("repo"), e.get("pr"))
-        t = tasks.setdefault(key, {"tokens": 0, "minutes": 0.0, "size": "", "model": "", "pattern": ""})
-        t["tokens"] += e.get("tokens") or 0
-        t["minutes"] += e.get("minutes") or 0
-        t["size"] = e.get("size") or t["size"] or sizes.get(("task", e.get("taskId")), "") or sizes.get((e.get("repo"), e.get("pr")), "")
-        t["model"] = e.get("model") or t["model"]
-        t["pattern"] = e.get("pattern") or t["pattern"]
-    return tasks
+        key = (event["repo"], event["pr"])
+        outcome = event.get("verdict") or event.get("decision")
+        if outcome in ("changes_requested", "not_ready"):
+            rejected[key] += 1
+        elif outcome in ("approved", "pass"):
+            passed[key] = max(passed.get(key, event["day"]), event["day"])
+            rounds[key] = max(rounds[key], event.get("round") or 1)
+    for key in data["rejectedBranches"]:
+        rejected[key] = max(rejected[key], 1)
+    done = [{"key": key, "day": day} for key, day in passed.items()]
+    return [{**pr_view(data["prs"], *item["key"]), "loops": max(1 + rejected[item["key"]], rounds[item["key"]])}
+            for item in in_weeks(done, weeks)]
 
 
-def token_dots(tasks: dict, field: str) -> list[dict]:
-    groups: dict = {}
-    for key, t in tasks.items():
-        name = key if isinstance(key, str) else f"{key[0]} #{key[1]}"
-        if t[field] or field == "size":
-            groups.setdefault(t[field] or "unknown", []).append(
-                (t["tokens"], f"{name}, {t['minutes']:.0f} min, {t['model'] or 'unknown model'}", None))
-    return [dots(name.replace("_", " "), points) for name, points in sorted(groups.items())]
+def reviews_tab(data: dict, weeks: set) -> dict:
+    tasks = in_weeks(data["closed"], recorded_weeks(weeks, data["starts"]["change"]))
+    changed = sum(data["was_changed"](t) for t in tasks)
+    unseen = sum(t.get("reviewedBy") != "human" and not data["was_changed"](t) for t in tasks)
+    requests = sorted(in_weeks(data["changes"], weeks), key=lambda c: c["at"], reverse=True)
+    loops = sorted(review_loops(data, weeks), key=lambda item: -item["loops"])
+    return {
+        "recorded": bool(recorded_weeks(weeks, data["starts"]["change"])),
+        "tasks": len(tasks), "changed": changed, "unseen": unseen, "clean": len(tasks) - changed - unseen,
+        "list": [{**pr_view(data["prs"], c["repo"], c["pr"]), "reason": c["reason"], "category": c.get("category") or ""} for c in requests],
+        "loops": {"average": round(sum(i["loops"] for i in loops) / len(loops), 1) if loops else None, "list": loops},
+    }
 
 
-def m_cost_per_task(ctx):
-    tasks = run_groups(ctx)
-    if not tasks:
-        return no_data(18, "Run events (kind=run) with repo, tokens and taskId or pr, plus size, model and minutes.")
-    rows = []
-    for field in ("size", "model"):
-        groups: dict = {}
-        for t in tasks.values():
-            groups.setdefault(t[field] or "unknown", []).append(t)
-        for name, ts in sorted(groups.items()):
-            rows.append(row(f"{field} {name}", f"{fmt_num(median(t['tokens'] for t in ts))} tokens, "
-                                              f"{median(t['minutes'] for t in ts):.0f} min ({len(ts)} tasks)"))
-    return make(18, sample_status(len(tasks), 10), f"{fmt_num(median(t['tokens'] for t in tasks.values()))} tokens",
-                f"Median per task over {len(tasks)} tasks.", len(tasks),
-                "" if len(tasks) >= 10 else "At least 10 tasks with run events.", rows,
-                chart_of("dots", "tokens", "What did each task cost, by size?", token_dots(tasks, "size"), len(tasks) < 10))
+def task_costs(events: list[dict], tasks: list[dict]) -> dict:
+    """{task id: {minutes, cost, tokens}}: the sum of the runs of each task. Only runs with a cost count."""
+    by_pr = {t["key"]: t["id"] for t in tasks if t["key"]}
+    out: dict = {}
+    for event in events:
+        if event.get("cost") is None:
+            continue
+        task_id = event.get("taskId") or by_pr.get((event["repo"], event.get("pr")))
+        total = out.setdefault(task_id, {"minutes": 0.0, "cost": 0.0, "tokens": 0})
+        for key in total:
+            total[key] += event.get(key) or 0
+    return out
 
 
-def m_pattern_results(ctx):
-    tasks = run_groups(ctx)
-    groups: dict = {}
-    for t in tasks.values():
-        if t["pattern"]:
-            groups.setdefault(t["pattern"], []).append(t)
-    if not groups:
-        return no_data(19, "Run events (kind=run) with a pattern value.")
-    rows = [row(f"{p}{' (n<10)' if len(ts) < 10 else ''}",
-                f"{len(ts)} tasks, {fmt_num(median(t['tokens'] for t in ts))} tokens, {median(t['minutes'] for t in ts):.0f} min")
-            for p, ts in sorted(groups.items(), key=lambda kv: -len(kv[1]))]
-    small = [p for p, ts in groups.items() if len(ts) < 10]
-    n = sum(len(ts) for ts in groups.values())
-    return make(19, "partial" if small else "ok", f"{len(groups)} patterns",
-                f"{n} tasks. " + (f"Fewer than 10 tasks for: {', '.join(small)}." if small else "Every pattern has 10 or more tasks."),
-                n, "More tasks per pattern (at least 10 each)." if small else "", rows,
-                chart_of("dots", "tokens", "What did each task cost, by agent pattern?", token_dots(tasks, "pattern"), bool(small)))
+def cost_tab(data: dict, weeks: set) -> dict:
+    tasks = in_weeks(data["closed"], weeks)
+    rows = [{"code": t.get("code") or "", "title": t.get("title") or "", "size": t.get("size") or "", "id": t["id"],
+             **data["costs"][t["id"]]} for t in tasks if t["id"] in data["costs"]]
+    sizes = []
+    for size in (*SIZES, ""):
+        mine = [r for r in rows if r["size"] == size]
+        closed = sum((t.get("size") or "") == size for t in tasks)
+        if not size and not closed:
+            continue
+        sizes.append({"label": size.capitalize() or "Not sized", "closed": closed, "measured": len(mine),
+                      **{key: sum(r[key] for r in mine) / len(mine) if mine else None for key in ("minutes", "cost", "tokens")},
+                      "totalCost": sum(r["cost"] for r in mine) if mine else None})
+    return {"closed": len(tasks), "measured": len(rows), "sizes": sizes, "list": sorted(rows, key=lambda r: -r["cost"])}
 
 
-def m_catch_stage(ctx):
-    counts = {"lint": 0, "test": 0, "review": 0, "user": 0, "after_deploy": 0}
-    for issue in ctx["issues"]:
-        stage = issue.get("stage")
-        if stage not in ("lint", "test", "review"):
-            stage = "test" if issue.get("source") == "test" else "review" if issue.get("source") == "review" else None
-        if stage:
-            counts[stage] += 1
-    for e in ctx["events"]:
-        if e.get("kind") == "escape" and e.get("stage") in ("user", "after_deploy"):
-            counts[e["stage"]] += 1
-    total = sum(counts.values())
-    if not total:
-        return no_data(20, "Archived issues and escape events with a stage.")
-    rows = [row(name.replace("_", " "), f"{c} ({pct(c, total)})") for name, c in counts.items()]
-    needs = "" if counts["lint"] else "Issues with stage lint (lint failures are not logged yet)."
-    return make(20, "partial" if needs else "ok", f"{pct(counts['user'] + counts['after_deploy'], total)} late",
-                f"{counts['user'] + counts['after_deploy']} of {total} defects were caught by the user or after deploy.", total, needs, rows,
-                chart_of("bars", "count", "How early are defects caught? Earlier is cheaper.",
-                         [bar(name.replace("_", " ").capitalize(), [c], note="not logged yet" if name == "lint" and not c else "")
-                          for name, c in counts.items()]))
+def retro_tab(data: dict, weeks: set) -> dict:
+    found = sorted(in_weeks(data["retros"], weeks), key=lambda e: e["at"], reverse=True)
+    return {"list": [{key: e.get(key) or "" for key in ("suggestion", "why", "level", "repo")} for e in found]}
 
 
-CALCULATIONS = (m_prs_waiting, m_deploy_failure, m_measurement_health, m_escaped_defects, m_policy_compliance,
-                m_lead_time, m_unreleased, m_recovery_time, m_reviewer_gaps, m_recurring_patterns,
-                m_fix_effectiveness, m_first_pass_checks, m_review_rounds, m_gate_decisions, m_cycle_time,
-                m_column_time, m_wip, m_cost_per_task, m_pattern_results, m_catch_stage)
+TABS = {"errors": errors_tab, "merge": merge_tab, "reviews": reviews_tab, "cost": cost_tab, "retro": retro_tab}
 
 
-def compute_metrics(ctx: dict) -> list[dict]:
-    """Pure: the 20 metric items, in order, from a ctx dict (see build_metrics)."""
-    items = []
-    for number, func in enumerate(CALCULATIONS, start=1):
+def report_for(data: dict, weeks: set) -> dict:
+    """Every tab of one period. A tab that fails says so and leaves the others alone."""
+    out = {}
+    for name, build in TABS.items():
         try:
-            items.append(func(ctx))
-        except Exception as err:  # noqa: BLE001 - one broken metric must not hide the others
-            items.append(no_data(number, "Fix the calculation.", f"The calculation failed: {err}"))
-    return items
+            out[name] = build(data, weeks)
+        except Exception as err:  # noqa: BLE001 - one broken tab must not hide the others
+            out[name] = {"failed": f"The calculation failed: {err}"}
+    return out
 
 
-def weekly_report_text(reviews_dir: Path, now: dt.datetime) -> str | None:
-    try:
-        report = Path(reviews_dir) / WEEKLY_REPORT
-        # The placeholder file written before the first report has no period line.
-        if "**Period:**" not in report.read_text(encoding="utf-8", errors="replace"):
-            return None
-        stamp = report.stat().st_mtime
-    except OSError:
-        return None
-    return dt.datetime.fromtimestamp(stamp, dt.timezone.utc).date().isoformat()
+def week_range(ctx: dict, data: dict) -> list[dt.date]:
+    """Every week from the first closed task or error to now, oldest first, and no more than MAX_WEEKS."""
+    last = week_of(local_day(ctx["now"], ctx["zone"]))
+    days = [item["day"] for name in ("closed", "errors") for item in data[name] if item["day"]]
+    first = min([week_of(day) for day in days] or [last])
+    first = min(last, max(first, last - dt.timedelta(weeks=MAX_WEEKS - 1)))
+    return [first + dt.timedelta(weeks=n) for n in range((last - first).days // 7 + 1)]
+
+
+def compute_report(ctx: dict) -> dict:
+    """Pure: the weekly line, and one report per week plus "all", from a ctx dict (see build_metrics)."""
+    errors = [e for e in all_errors(ctx) if e["day"]]
+    closed = closed_tasks(ctx)
+    changes = change_requests(ctx)
+    changed_prs = {(c["repo"], c["pr"]) for c in changes}
+    changed_ids = {c["taskId"] for c in changes if c.get("taskId")}
+    data = {
+        "repos": ctx["repos"], "prs": pr_index(ctx), "errors": errors, "closed": closed, "changes": changes,
+        "commits": [{"repo": repo, "day": local_day(at, ctx["zone"])} for repo in ctx["repos"]
+                    for at in ctx["github"].get(repo, {}).get("commits") or []],
+        "gates": events_of(ctx, "gate"), "reviews": events_of(ctx, "review"), "retros": events_of(ctx, "retro"),
+        "rejectedBranches": rejected_branches(ctx), "costs": task_costs(events_of(ctx, "run"), closed), "starts": recording_starts(ctx, errors),
+        "was_changed": lambda task: task["key"] in changed_prs or task["id"] in changed_ids,
+    }
+    weeks = week_range(ctx, data)
+    reports = {week.isoformat(): report_for(data, {week}) for week in weeks}
+    reports["all"] = report_for(data, set(weeks))
+    trend = []
+    for week in weeks:
+        tab = reports[week.isoformat()]["errors"]
+        tasks = len(in_weeks(closed, {week}))
+        found = tab["errors"] if tab.get("recorded") else None
+        trend.append({"week": week.isoformat(), "tasks": tasks, "errors": found,
+                      "perTask": None if found is None else ratio(found, tasks), "perCommit": tab.get("perCommit")})
+    active = [week for week in weeks if any(in_weeks(data[name], {week}) for name in ("closed", "commits", "errors"))]
+    return {"weeks": [week.isoformat() for week in weeks], "defaultWeek": (active or weeks)[-1].isoformat(),
+            "recordedFrom": {kind: start.isoformat() if start else None for kind, start in data["starts"].items()},
+            "averagePerCommit": reports["all"]["errors"].get("perCommit"), "trend": trend, "reports": reports}
 
 
 def build_metrics(board: dict, data_dir: Path, force: bool = False) -> dict:
@@ -1313,11 +776,9 @@ def build_metrics(board: dict, data_dir: Path, force: bool = False) -> dict:
         except OSError:
             pass
         github, github_at, error = load_github(data_dir, force, now)
-        ctx = {
-            "now": now, "board": board or {}, "github": github, "repos": REPOS, "windowDays": WINDOW_DAYS,
+        report = compute_report({
+            "now": now, "zone": None, "board": board or {}, "github": github, "repos": REPOS,
             "events": read_jsonl(data_dir / EVENTS_NAME), "issues": read_jsonl(data_dir / ARCHIVE_NAME),
-            "history": read_jsonl(data_dir / HISTORY_NAME), "weeklyReport": weekly_report_text(reviews_dir, now) if reviews_dir else None,
-        }
-        metrics = compute_metrics(ctx)
-    return {"generatedAt": iso(now), "githubAt": github_at, "stale": bool(error), "error": error,
-            "windowDays": WINDOW_DAYS, "metrics": metrics}
+            "recordedFrom": SETTINGS["recordedFrom"],
+        })
+    return {"generatedAt": iso(now), "githubAt": github_at, "stale": bool(error), "error": error, **report}
