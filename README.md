@@ -175,7 +175,7 @@ The page opens on the latest week that has data. Weeks start on Monday, in the t
 
 | Tab | What it shows |
 |---|---|
-| Summary | A paragraph with the most important results compared with the week before (built by `overview` in `metrics.py`, without AI), the sizes of the closed tasks, this week and the week before, the pull requests marked for auto-merge, and the tasks that you reviewed by hand with how many needed a change |
+| Summary | A paragraph with the most important results compared with the week before (built by `overview` in `metrics.py`, without AI), four key numbers, the sizes of the closed tasks, this week and the week before, the pull requests marked for auto-merge, and the tasks that you reviewed by hand with how many needed a change |
 | Errors | Errors per commit (the week, the week before, and the average of all weeks), tasks and errors per week, a list with the most frequent error first, errors by type, and errors and commits per repo |
 | Auto-merge | How many pull requests that were marked for auto-merge merged without you, the ones that were stopped and why, and the percentages per repo |
 | Reviews | The tasks for which you requested a change, each of those pull requests with the reason and the type of mistake, and the review loops until a pull request passed |

@@ -215,10 +215,12 @@ const MetricsChart = (() => {
 
     // ---- pie ----
     // slices: [{label, value, tone}]. The key next to the pie holds each count and share.
-    function pie({slices, name}) {
+    // Without `key`, a caption goes under the pie, and the page shows the key elsewhere.
+    // `stacked` puts the key under the pie, for a narrow card. metrics.css undoes it where the card is wide.
+    function pie({slices, name, key = true, caption = '', stacked = false}) {
         const total = slices.reduce((sum, slice) => sum + slice.value, 0)
         const share = value => `${Math.round(100 * value / total)}%`
-        const figure = node('figure', 'metricsChart metricsPie')
+        const figure = node('figure', `metricsChart metricsPie${key ? '' : ' metricsPieAlone'}${stacked ? ' metricsPieStacked' : ''}`)
         const drawing = svgNode('svg', {class: 'metricsPieDrawing', viewBox: '-102 -102 204 204', role: 'group', 'aria-label': name})
         let angle = -TURN / 4
         for (const {label, value, tone} of slices) {
@@ -236,15 +238,19 @@ const MetricsChart = (() => {
             drawing.append(slice)
             angle = end
         }
-        const key = node('ul', 'metricsPieKey')
+        if (!key) {
+            figure.append(drawing, node('figcaption', 'metricsPieCaption', caption))
+            return figure
+        }
+        const list = node('ul', stacked ? 'metricsPieKey metricsPieKeyRow' : 'metricsPieKey')
         for (const {label, value, tone} of slices) {
             const item = node('li', 'metricsPieKeyItem')
             const words = node('span', 'metricsPieKeyText')
             words.append(node('strong', 'metricsPieKeyValue', `${value} (${share(value)})`), node('span', 'metricsPieKeyLabel', label))
             item.append(node('span', `metricsLegendSwatch metricsTone-${tone}`), words)
-            key.append(item)
+            list.append(item)
         }
-        figure.append(drawing, key)
+        figure.append(drawing, list)
         return figure
     }
 

@@ -44,8 +44,9 @@ const MetricsPage = (() => {
     }
 
     // ---- building blocks ----
-    function card(title, {wide = false, note = ''} = {}) {
-        const box = node('article', wide ? 'metricsCard metricsCardWide' : 'metricsCard')
+    // `wide` fills the row. `double` takes two of the four columns that the Summary has on a wide screen.
+    function card(title, {wide = false, double = false, note = ''} = {}) {
+        const box = node('article', `metricsCard${wide ? ' metricsCardWide' : ''}${double ? ' metricsCardDouble' : ''}`)
         box.append(node('h3', 'metricsCardTitle', title))
         if (note) box.append(node('p', 'metricsCardNote', note))
         return box
@@ -110,25 +111,54 @@ const MetricsPage = (() => {
     }
 
     // ---- tabs ----
-    // The size of the tasks that were closed in a period (a week or "all").
-    function sizesCard(title, period) {
-        const box = card(title, {note: period === ALL ? 'All weeks' : weekName(period)})
-        const report = page.payload.reports[period].cost
-        if (report.failed) box.append(empty(report.failed))
-        else if (!report.closed) box.append(empty('No task was closed in this period.'))
-        else {
-            box.append(MetricsChart.pie({name: `${title}, ${count(report.closed, 'task')}`, slices: report.sizes.map(size => (
-                {label: size.label, value: size.closed, tone: SIZE_TONES[size.label] || 'none'}))}))
+    // The sizes of the closed tasks: one pie for the period and one for the week before, with one key that compares them.
+    function sizesCard() {
+        const {weeks, reports} = page.payload
+        const before = weeks[weeks.indexOf(page.period) - 1]
+        const periods = [[page.period === ALL ? 'All weeks' : 'This week', page.period]]
+        if (page.period !== ALL) periods.push(['The week before', before])
+        const box = card('Task sizes', {wide: true, note: 'The tasks that were closed, by size.'})
+        const row = node('div', 'metricsSizes')
+        const columns = periods.map(([label, period]) => {
+            const report = period ? reports[period].cost : {}
+            const caption = period && period !== ALL ? `${label}, ${weekName(period)}` : label
+            const known = !report.failed && report.closed
+            if (known) {
+                row.append(MetricsChart.pie({name: `${caption}: ${count(report.closed, 'task')}`, key: false, caption, slices: report.sizes.map(size => (
+                    {label: size.label, value: size.closed, tone: SIZE_TONES[size.label] || 'none'}))}))
+            } else {
+                const gap = node('div', 'metricsSizesGap')
+                gap.append(node('p', 'metricsSizesGapText', report.failed || (period ? 'No task was closed.' : 'There is no earlier week.')),
+                    node('p', 'metricsPieCaption', caption))
+                row.append(gap)
+            }
+            return {label: caption, sizes: known ? report.sizes : [], closed: report.closed}
+        })
+        const labels = [...new Set(columns.flatMap(column => column.sizes.map(size => size.label)))]
+        if (labels.length) {
+            const order = [...Object.keys(SIZE_TONES), 'Not sized']
+            labels.sort((a, b) => order.indexOf(a) - order.indexOf(b))
+            const key = node('div', 'metricsSizesKey')
+            key.append(tableOf(['Size', ...columns.map(column => column.label)], labels.map(label => {
+                const name = node('span', 'metricsSizesName')
+                name.append(node('span', `metricsLegendSwatch metricsTone-${SIZE_TONES[label] || 'none'}`), label)
+                return [name, ...columns.map(column => {
+                    const size = column.sizes.find(item => item.label === label)
+                    return size ? `${size.closed} (${share(size.closed, column.closed)})` : '–'
+                })]
+            }), columns.map((_, index) => index + 1)))
+            row.append(key)
         }
+        box.append(row)
         return box
     }
 
-    function autoMergeCard(report) {
+    function autoMergeCard(report, stacked = false) {
         const box = card('PRs marked for auto-merge', {note: 'The tripwire stops a tiny or small PR that needs your review, for example because it adds a package.'})
         if (report.failed) box.append(empty(report.failed))
         else if (!report.recorded) box.append(empty(`Merge decisions were not recorded in ${periodName()}. ${startText('gate')}`))
         else {
-            box.append(report.merged + report.stopped ? MetricsChart.pie({name: 'PRs marked for auto-merge', slices: [
+            box.append(report.merged + report.stopped ? MetricsChart.pie({name: 'PRs marked for auto-merge', stacked, slices: [
                 {label: 'Merged automatically', value: report.merged, tone: 'main'},
                 {label: 'Stopped by the tripwire', value: report.stopped, tone: 'second'},
             ]}) : empty(`No PR was marked for auto-merge in ${periodName()}.`))
@@ -136,12 +166,12 @@ const MetricsPage = (() => {
         return box
     }
 
-    function handReviewCard(report) {
+    function handReviewCard(report, stacked = false) {
         const box = card('Tasks that you reviewed by hand', {note: 'Closed tasks, by whether you asked for a change.'})
         if (report.failed) box.append(empty(report.failed))
         else if (!report.recorded) box.append(empty(`Your change requests were not recorded in ${periodName()}. ${startText('change')}`))
         else {
-            box.append(report.changed + report.clean ? MetricsChart.pie({name: 'Tasks that you reviewed by hand', slices: [
+            box.append(report.changed + report.clean ? MetricsChart.pie({name: 'Tasks that you reviewed by hand', stacked, slices: [
                 {label: 'Needed a change', value: report.changed, tone: 'second'},
                 {label: 'No change needed', value: report.clean, tone: 'third'},
             ]}) : empty(`You reviewed no closed task by hand in ${periodName()}.`))
@@ -149,21 +179,37 @@ const MetricsPage = (() => {
         return box
     }
 
+    // Four numbers under the paragraph, each with the week before.
+    function keyNumbers() {
+        const {weeks, trend, reports, averagePerCommit} = page.payload
+        const index = weeks.indexOf(page.period)
+        const averageCost = period => {
+            const cost = reports[period].cost
+            return cost.measured ? cost.list.reduce((sum, task) => sum + task.cost, 0) / cost.measured : null
+        }
+        const all = page.period === ALL
+        const now = all
+            ? {tasks: reports[ALL].cost.closed, errors: reports[ALL].errors.recorded ? reports[ALL].errors.errors : null, perCommit: averagePerCommit, cost: averageCost(ALL)}
+            : {...trend[index], cost: averageCost(page.period)}
+        const before = index > 0 ? {...trend[index - 1], cost: averageCost(weeks[index - 1])} : null
+        const show = (value, format) => (value === null || value === undefined ? '–' : format(value))
+        const box = node('div', 'metricsStats')
+        for (const [label, key, format] of [['Tasks closed', 'tasks', String], ['Errors', 'errors', String],
+            ['Errors per commit', 'perCommit', decimals], ['Average cost of a task', 'cost', money]]) {
+            const stat = node('div', 'metricsStat')
+            const detail = all ? 'All weeks' : !before ? 'No earlier week' : before[key] === null || before[key] === undefined ? `${key === 'errors' ? 'Not recorded' : 'No value'} the week before` : `${format(before[key])} the week before`
+            stat.append(node('p', 'metricsStatLabel', label), node('p', 'metricsStatValue', show(now[key], format)), node('p', 'metricsStatDetail', detail))
+            box.append(stat)
+        }
+        return box
+    }
+
     // It shows numbers of other tabs, so it has no report of its own.
     function summaryTab() {
-        const {weeks, reports} = page.payload
-        const before = weeks[weeks.indexOf(page.period) - 1]
-        const {merge, reviews, overview} = reports[page.period]
-        const text = card(page.period === ALL ? 'All weeks in short' : 'The week in short', {wide: true, note: page.period === ALL ? '' : weekName(page.period)})
-        text.append(node('p', 'metricsOverview', overview.text || overview.failed))
-        const title = 'Task sizes, the week before'
-        let previous
-        if (before) previous = sizesCard(title, before)
-        else {
-            previous = card(title)
-            previous.append(empty(page.period === ALL ? 'Choose one week to compare it with the week before.' : 'There is no earlier week.'))
-        }
-        return [text, sizesCard(page.period === ALL ? 'Task sizes' : 'Task sizes, this week', page.period), previous, autoMergeCard(merge), handReviewCard(reviews)]
+        const {merge, reviews, overview} = page.payload.reports[page.period]
+        const text = card(page.period === ALL ? 'All weeks in short' : 'The week in short', {double: true, note: page.period === ALL ? '' : weekName(page.period)})
+        text.append(node('p', 'metricsOverview', overview.text || overview.failed), keyNumbers())
+        return [text, autoMergeCard(merge, true), handReviewCard(reviews, true), sizesCard()]
     }
 
     function trendCard() {
@@ -465,6 +511,7 @@ const MetricsPage = (() => {
         }
         const report = page.payload.reports[page.period][page.tab] || {}
         const draw = TABS.find(([name]) => name === page.tab)[2]
+        parts.body.classList.toggle('metricsBodySummary', page.tab === 'summary')
         parts.body.replaceChildren(...(report.failed ? [node('p', 'metricsEmpty', report.failed)] : draw(report)))
     }
 
