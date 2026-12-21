@@ -872,8 +872,7 @@ def compute_report(ctx: dict) -> dict:
         found = tab["errors"] if tab.get("recorded") else None
         trend.append({"week": week.isoformat(), "tasks": tasks, "errors": found,
                       "perTask": None if found is None else ratio(found, tasks), "perCommit": tab.get("perCommit")})
-    active = [week for week in weeks if any(in_weeks(data[name], {week}) for name in ("closed", "commits", "errors"))]
-    return {"weeks": [week.isoformat() for week in weeks], "defaultWeek": (active or weeks)[-1].isoformat(),
+    return {"weeks": [week.isoformat() for week in weeks], "defaultWeek": weeks[-1].isoformat(),
             "recordedFrom": {kind: start.isoformat() if start else None for kind, start in data["starts"].items()},
             "averagePerCommit": reports["all"]["errors"].get("perCommit"), "trend": trend, "reports": reports}
 

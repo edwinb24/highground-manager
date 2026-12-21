@@ -171,7 +171,7 @@ The pages show task titles with a capital on each word. The stored title doesn't
 
 ## Metrics
 
-The page opens on the latest week that has data. Weeks start on Monday, in the time zone of the computer that runs the server. "Not recorded" means that nobody logged that kind of data yet, and 0 means that it was logged and nothing happened.
+The page opens on the current week, also when that week has no data yet. Weeks start on Monday, in the time zone of the computer that runs the server. "Not recorded" means that nobody logged that kind of data yet, and 0 means that it was logged and nothing happened.
 
 | Tab | What it shows |
 |---|---|
