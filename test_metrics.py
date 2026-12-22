@@ -163,6 +163,18 @@ class CostAndRetroTests(unittest.TestCase):
         self.assertIsNone(sizes["Large"]["cost"])
         self.assertNotIn("Not sized", sizes)
 
+    def test_a_canceled_task_counts_as_closed_and_is_marked(self):
+        runs = [{"kind": "run", "repo": "r1", "taskId": "t2", "tokens": 5, "minutes": 3, "cost": 0.5, "at": ts(2)}]
+        canceled = task(2, status="canceled", doneAt=None, canceledAt=ts(1))
+        tab = report(tab="cost", tasks=[task(1), canceled], events=runs)
+        self.assertEqual((tab["closed"], tab["canceled"], tab["measured"]), (2, 1, 1))
+        self.assertEqual([(row["id"], row["canceled"], row["cost"]) for row in tab["list"]], [("t2", True, 0.5)])
+
+    def test_a_canceled_task_closes_on_the_day_it_was_canceled(self):
+        canceled = task(1, days_ago=8, status="canceled", canceledAt=ts(1))  # its old doneAt does not count
+        out = report(tasks=[canceled, task(2, status="canceled", doneAt=None)])  # no canceledAt: not closed
+        self.assertEqual([(week["week"], week["tasks"], week["canceled"]) for week in out["trend"]], [(THIS, 1, 1)])
+
     def test_retro_suggestions_of_the_week(self):
         events = [{"kind": "retro", "suggestion": "Add a rule", "level": "rule", "at": ts(1)}, {"kind": "retro", "suggestion": "Old", "at": ts(8)}]
         self.assertEqual(report(tab="retro", events=events)["list"], [{"suggestion": "Add a rule", "why": "", "level": "rule", "repo": ""}])
@@ -184,6 +196,12 @@ class OverviewTests(unittest.TestCase):
         self.assertIn("The most frequent one occurred 2 times: No label here.", text)
         self.assertIn("The tripwire stopped 1 of 2 PRs marked for auto-merge (50%, up from 0%).", text)
         self.assertIn("Small tasks were 67% of the total, down from 100%.", text)
+
+    def test_says_how_many_closed_tasks_were_canceled(self):
+        tasks = [task(1), task(2, status="canceled", doneAt=None, canceledAt=ts(1)), task(3, 8)]
+        self.assertIn("2 tasks were closed (1 canceled), 1 more than the week before (1).", self.text(tasks=tasks))
+        self.assertIn("3 tasks were closed (1 canceled).", self.text("all", tasks=tasks))
+        self.assertNotIn("canceled", self.text(LAST, tasks=tasks))
 
     def test_a_long_title_is_shortened(self):
         text = self.text(issues=[issue("word " * 60)])

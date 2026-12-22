@@ -10,12 +10,14 @@ const VIEWS = {
     backlog: {eyebrow: 'Planning', title: 'Backlog'},
     dashboard: {eyebrow: 'Sprint', title: 'Dashboard'},
     archive: {eyebrow: 'History', title: 'Done Archive'},
+    canceled: {eyebrow: 'History', title: 'Canceled'},
     metrics: {eyebrow: 'Insights', title: 'Metrics'},
 }
 const SIZES = {tiny: 'Tiny', small: 'Small', medium: 'Medium', large: 'Large'}
 const REVIEWERS = {human: {emoji: '🧑', name: 'Human'}, robot: {emoji: '🤖', name: 'Robot'}}
-const STATUS_NAMES = {backlog: 'Backlog', todo: 'To Do', development: 'In Development', review: 'Reviewing', done: 'Done', archived: 'Done Archive'}
-const FINISHED_STATUSES = ['done', 'archived']
+const STATUS_NAMES = {backlog: 'Backlog', todo: 'To Do', development: 'In Development', review: 'Reviewing', done: 'Done', archived: 'Done Archive', canceled: 'Canceled'}
+// A blocker stops blocking once it reaches one of these statuses. A canceled task is no longer needed.
+const FINISHED_STATUSES = ['done', 'archived', 'canceled']
 const ARCHIVE_DAYS = 7
 const DAY_MS = 24 * 60 * 60 * 1000
 
@@ -278,6 +280,20 @@ function renderArchive() {
     })
 }
 
+function renderCanceled() {
+    const tasks = tasksWith('canceled').sort((a, b) => (b.canceledAt || '').localeCompare(a.canceledAt || ''))
+    renderList($('#view-canceled'), tasks, {
+        emptyText: 'No task was canceled. A task is canceled when it is no longer needed.',
+        metaFor: task => `Canceled ${formatDate(task.canceledAt)}`,
+        actionsFor: task => [
+            element('button', {
+                class: 'button ghost small',
+                onclick: () => updateTask(task.id, {status: 'backlog'}, `"${task.title}" reopened in the backlog`),
+            }, 'Reopen'),
+        ],
+    })
+}
+
 let draggedId = null
 
 function renderDashboard() {
@@ -436,6 +452,7 @@ function render() {
     if (view === 'backlog') renderBacklog()
     if (view === 'dashboard') renderDashboard()
     if (view === 'archive') renderArchive()
+    if (view === 'canceled') renderCanceled()
 }
 
 // ---------- Sidebar ----------
@@ -734,7 +751,8 @@ $('#edit-task').addEventListener('click', () => {
 })
 
 // A task link (#task/<id>) shows the view the task is in and opens it.
-const viewForStatus = status => status === 'backlog' ? 'backlog' : status === 'archived' ? 'archive' : 'dashboard'
+const OWN_VIEWS = {backlog: 'backlog', archived: 'archive', canceled: 'canceled'}
+const viewForStatus = status => OWN_VIEWS[status] || 'dashboard'
 
 function openLinkedTask() {
     const id = state.linkedTaskId

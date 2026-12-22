@@ -119,6 +119,8 @@ class CollectTests(unittest.TestCase):
         closed = [board_task("task-one", doneAt=at(5))]
         self.assertEqual(self.runs(rows, closed)["task-one"]["cost"], 20)
         self.assertEqual(self.runs(rows, closed, counted={"task-one": at(1)}), {})
+        canceled = [board_task("task-one", canceledAt=at(5))]  # a canceled task stops counting the same way
+        self.assertEqual(self.runs(rows, canceled)["task-one"]["cost"], 20)
 
     def test_a_mention_is_not_work(self):
         self.assertEqual(self.runs([typed(0), call(1, "curl localhost/api/tasks/task-one", "a")], [board_task("task-one")]), {})

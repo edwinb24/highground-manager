@@ -155,6 +155,23 @@ class StatusHistoryTests(ServerCase):
         rows = self.history()
         self.assertEqual([(r["from"], r["to"]) for r in rows], [(None, "backlog"), ("backlog", "development")])
 
+    def test_canceled_sets_and_clears_canceled_at(self):
+        _, task = self.call("POST", "/api/tasks", {"title": "A", "status": "done"})
+        _, got = self.call("PATCH", f"/api/tasks/{task['id']}", {"status": "canceled"})
+        self.assertEqual((got["status"], got["doneAt"]), ("canceled", None))
+        self.assertTrue(got["canceledAt"])
+        self.assertEqual((self.history()[-1]["from"], self.history()[-1]["to"]), ("done", "canceled"))
+        _, got = self.call("PATCH", f"/api/tasks/{task['id']}", {"status": "backlog"})
+        self.assertNotIn("canceledAt", got)
+
+    def test_a_canceled_task_is_not_archived(self):
+        _, task = self.call("POST", "/api/tasks", {"title": "A", "status": "canceled"})
+        board = json.loads((self.data / "board.json").read_text(encoding="utf-8"))
+        board["tasks"][0]["canceledAt"] = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30)).isoformat()
+        (self.data / "board.json").write_text(json.dumps(board), encoding="utf-8")
+        _, got = self.call("GET", "/api/board")
+        self.assertEqual(got["tasks"][0]["status"], "canceled")
+
     def test_auto_archive_records_history(self):
         _, task = self.call("POST", "/api/tasks", {"title": "A", "status": "done"})
         board = json.loads((self.data / "board.json").read_text(encoding="utf-8"))
@@ -222,6 +239,12 @@ class BlockedByTests(ServerCase):
         self.assertFalse(self.call("GET", f"/api/tasks/{c['id']}")[1]["blocked"])
         _, board = self.call("GET", "/api/board")
         self.assertFalse(next(t for t in board["tasks"] if t["id"] == c["id"])["blocked"])
+
+    def test_a_canceled_blocker_no_longer_blocks(self):
+        a = self.create()
+        c = self.create(blockedBy=[a["id"]])
+        self.patch(a, status="cancelled")  # the British spelling is accepted
+        self.assertFalse(self.call("GET", f"/api/tasks/{c['id']}")[1]["blocked"])
 
     def test_a_string_of_ids_is_accepted(self):
         a, b = self.create(), self.create()
