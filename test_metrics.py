@@ -242,9 +242,9 @@ class OverviewTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
-    def test_opens_on_the_latest_week_with_data(self):
+    def test_opens_on_the_current_week_even_without_data(self):
         out = report(tasks=[task(1, 8)])
-        self.assertEqual((out["weeks"], out["defaultWeek"]), ([LAST, THIS], LAST))
+        self.assertEqual((out["weeks"], out["defaultWeek"]), ([LAST, THIS], THIS))
 
     def test_weeks_start_on_monday_and_dates_do_not_move(self):
         zone = dt.timezone(dt.timedelta(hours=-6))

@@ -173,7 +173,7 @@ The pages show task titles with a capital on each word. The stored title doesn't
 
 ## Metrics
 
-The page opens on the latest week that has data. Weeks start on Monday, in the time zone of the computer that runs the server. "Not recorded" means that nobody logged that kind of data yet, and 0 means that it was logged and nothing happened.
+The page opens on the current week, also when that week has no data yet. Weeks start on Monday, in the time zone of the computer that runs the server. "Not recorded" means that nobody logged that kind of data yet, and 0 means that it was logged and nothing happened.
 
 A closed task is one that reached Done (on the day it got there) or was canceled (on its `canceledAt` day). A canceled task counts like any other closed task: its errors, reviews, merges, time and cost stay in every tab. The summary says how many of the closed tasks were canceled ("3 tasks were closed (1 canceled)"), and the cost list marks them "(canceled)".
 
