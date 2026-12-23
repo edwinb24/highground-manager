@@ -329,10 +329,17 @@ h1 {
     background-image: repeating-linear-gradient(135deg, color-mix(in srgb, var(--repo-color) 13%, transparent) 0 14px, transparent 14px 28px);
 }
 
-/* Darker colored text, so that it stays readable on the stripes */
-.humanTask .project-label { color: hsl(var(--hue) 45% 25%); }
+/* A canceled task in the Done column. Only the color changes, so a human task keeps its stripes. */
+.cardCanceled { background-color: #efc9cc; }
+
+/* Darker colored text, so that it stays readable on the stripes and on the canceled color */
+.humanTask .project-label,
+.cardCanceled .project-label { color: hsl(var(--hue) 45% 25%); }
 .humanTask .pr-link,
+.cardCanceled .pr-link,
 .humanTask .card-foot .link-button { color: #7f4526; }
+
+.cardCanceled .card-foot { color: #4a414e; }
 
 .empty { color: var(--text-soft); font-style: italic; padding: 12px 3px; }
 
@@ -483,6 +490,19 @@ fieldset { border: 0; padding: 0; margin: 0; display: grid; gap: 12px; }
 .dialog-foot .button.ghost { color: var(--ink); }
 .spacer { flex: 1; }
 
+/* The question before a task is canceled */
+.cancelDialog { width: min(620px, calc(100vw - 48px)); border-top-color: #a83a3a; }
+.cancelDialogForm { display: grid; gap: 18px; padding: 30px 36px; }
+.cancelDialogTitle { margin: 0; font: 700 32px/1.1 var(--font); }
+.cancelDialogText { margin: 0; overflow-wrap: anywhere; }
+.cancelDialogActions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 15px; }
+
+/* A darker red than --danger, so that the text is readable on the light dialog */
+.dialogHeadActions .button.danger,
+.cancelDialogActions .button.danger { color: #a83a3a; border-color: #a83a3a; }
+
+.chartPatterns { position: absolute; }
+
 /* Read-only task: the fields look like text until the pencil is clicked */
 #task-form.taskFormReadOnly input, #task-form.taskFormReadOnly textarea, #task-form.taskFormReadOnly select {
     padding: 0;
@@ -565,6 +585,17 @@ fieldset { border: 0; padding: 0; margin: 0; display: grid; gap: 12px; }
     background: #f9e0da;
     color: #8a2e1c;
     font: 700 17px/24px var(--font);
+    white-space: nowrap;
+}
+
+/* "Canceled" tag on a card in Done: 28px tall, so the radius is 14px */
+.tagCanceled {
+    display: inline-block;
+    padding: 0 13px;
+    border-radius: 14px;
+    background: #8f3a48;
+    color: #fff;
+    font: 700 17px/28px var(--font);
     white-space: nowrap;
 }
 

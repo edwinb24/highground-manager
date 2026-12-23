@@ -76,6 +76,7 @@
             <header class="dialog-head">
                 <h2 id="dialog-title" tabindex="-1">New Task</h2>
                 <div class="dialogHeadActions">
+                    <button type="button" class="button danger small" id="cancel-task" hidden>Cancel Task</button>
                     <button type="button" class="icon-button" id="edit-task" title="Edit" aria-label="Edit task" hidden>
                         <svg class="dialogHeadActionsIcon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 17.25V21h3.75L17.8 9.94l-3.74-3.75L3 17.25zM20.7 7.04a1 1 0 0 0 0-1.41l-2.33-2.34a1 1 0 0 0-1.42 0l-1.83 1.83 3.75 3.75 1.83-1.83z"></path></svg>
                     </button>
@@ -194,6 +195,25 @@
             </footer>
         </form>
     </dialog>
+
+    <dialog id="cancel-dialog" class="cancelDialog" aria-labelledby="cancel-dialog-title" aria-describedby="cancel-dialog-text">
+        <form method="dialog" class="cancelDialogForm">
+            <h2 class="cancelDialogTitle" id="cancel-dialog-title">Cancel This Task?</h2>
+            <p class="cancelDialogText" id="cancel-dialog-text"></p>
+            <div class="cancelDialogActions">
+                <button type="submit" class="button ghost cancelDialogKeep" value="keep">Keep Task</button>
+                <button type="submit" class="button danger" value="cancel">Cancel Task</button>
+            </div>
+        </form>
+    </dialog>
+
+    <!-- The fill of the canceled tasks in the pies (metricsFill-canceled in metrics.css) -->
+    <svg class="chartPatterns" width="0" height="0" aria-hidden="true" focusable="false">
+        <pattern id="canceled-stripes" width="12" height="12" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+            <rect width="12" height="12" fill="#bf5f84"></rect>
+            <rect width="4" height="12" fill="#e2b0c2"></rect>
+        </pattern>
+    </svg>
 
     <datalist id="project-options"></datalist>
     <datalist id="repo-options"></datalist>

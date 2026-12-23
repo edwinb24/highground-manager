@@ -163,12 +163,32 @@ class CostAndRetroTests(unittest.TestCase):
         self.assertIsNone(sizes["Large"]["cost"])
         self.assertNotIn("Not sized", sizes)
 
-    def test_a_canceled_task_counts_as_closed_and_is_marked(self):
+    def test_a_canceled_task_counts_as_closed_and_never_under_its_size(self):
         runs = [{"kind": "run", "repo": "r1", "taskId": "t2", "tokens": 5, "minutes": 3, "cost": 0.5, "at": ts(2)}]
         canceled = task(2, status="canceled", doneAt=None, canceledAt=ts(1))
         tab = report(tab="cost", tasks=[task(1), canceled], events=runs)
         self.assertEqual((tab["closed"], tab["canceled"], tab["measured"]), (2, 1, 1))
-        self.assertEqual([(row["id"], row["canceled"], row["cost"]) for row in tab["list"]], [("t2", True, 0.5)])
+        self.assertEqual([(row["id"], row["size"], row["cost"]) for row in tab["list"]], [("t2", "canceled", 0.5)])
+        sizes = {size["label"]: (size["closed"], size["measured"], size["totalCost"]) for size in tab["sizes"]}
+        self.assertEqual((sizes["Small"], sizes["Canceled"]), ((1, 0, None), (1, 1, 0.5)))
+        self.assertEqual(sum(closed for closed, _, _ in sizes.values()), tab["closed"])
+
+    def test_the_canceled_group_shows_only_when_a_task_was_canceled(self):
+        labels = [size["label"] for size in report(tab="cost", tasks=[task(1)])["sizes"]]
+        self.assertEqual(labels, ["Tiny", "Small", "Medium", "Large"])
+        unsized = [task(1, size=""), task(2, size="", status="canceled", canceledAt=ts(1))]
+        labels = [size["label"] for size in report(tab="cost", tasks=unsized)["sizes"]]
+        self.assertEqual(labels, ["Tiny", "Small", "Medium", "Large", "Canceled", "Not sized"])
+
+    def test_a_canceled_task_is_a_review_group_of_its_own(self):
+        stop = {"status": "canceled", "canceledAt": ts(1)}
+        tasks = [task(1, reviewer="human"), task(2, reviewer="human", **stop), task(3, reviewer="human", **stop), task(4, **stop)]
+        out = report(tasks=tasks, events=[event("change", 2, reason="x", category="bug")])["reports"][THIS]
+        reviews = out["reviews"]
+        self.assertEqual([reviews[key] for key in ("tasks", "changed", "clean", "unseen", "canceled")], [4, 0, 1, 0, 3])
+        self.assertEqual(len(reviews["list"]), 1)  # the change that you requested still shows
+        repo = out["merge"]["repos"][0]
+        self.assertEqual((repo["human"], repo["changed"]), (1, 0))
 
     def test_a_canceled_task_closes_on_the_day_it_was_canceled(self):
         canceled = task(1, days_ago=8, status="canceled", canceledAt=ts(1))  # its old doneAt does not count
@@ -202,6 +222,10 @@ class OverviewTests(unittest.TestCase):
         self.assertIn("2 tasks were closed (1 canceled), 1 more than the week before (1).", self.text(tasks=tasks))
         self.assertIn("3 tasks were closed (1 canceled).", self.text("all", tasks=tasks))
         self.assertNotIn("canceled", self.text(LAST, tasks=tasks))
+
+    def test_the_size_sentence_names_canceled_tasks_apart(self):
+        tasks = [task(1), *(task(n, status="canceled", canceledAt=ts(1)) for n in (2, 3))]
+        self.assertIn("Canceled tasks were 67% of the total.", self.text(tasks=tasks))
 
     def test_a_long_title_is_shortened(self):
         text = self.text(issues=[issue("word " * 60)])
