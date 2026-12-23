@@ -55,6 +55,7 @@ DOER_ALIASES = {"": "agent", "\U0001F916": "agent", "robot": "agent", "\U0001F9D
 # In these sizes the success criteria are a checklist ("- [ ] ..." lines) that the reviewer ticks.
 CHECKLIST_SIZES = SETTINGS["checklistSizes"]
 ARCHIVE_AFTER = dt.timedelta(days=7)
+MERGE_CHECK_SECONDS = 60
 LIST_KINDS = ("projects", "repos", "workTypes")
 TEXT_FIELDS = ("title", "description", "successCriteria", "tests", "prLink", "project", "repo", "size", "reviewedBy", "doneBy")
 TASK_FIELDS = TEXT_FIELDS + ("workTypes", "status", "order", "blockedBy")
@@ -261,6 +262,56 @@ def apply_status(task: dict, status: str) -> None:
         task["canceledAt"] = now_iso()
     else:
         task.pop("canceledAt", None)
+
+
+def finish_merged_tasks() -> list:
+    """Move each task in Reviewing to Done once GitHub has its change in the main branch.
+
+    Returns one message per link that could not be checked. GitHub is asked without the lock,
+    so a task that changed in the meantime keeps its change.
+    """
+    with lock:
+        board = load_board()
+    waiting = {t["id"]: t["prLink"] for t in board["tasks"] if t["status"] == "review" and t.get("prLink")}
+    if not waiting:
+        return []
+    import merges  # imported here so a broken metrics.py cannot stop the board
+    merged, errors = {}, []
+    for task_id, link in waiting.items():
+        try:
+            if merges.is_merged(link):
+                merged[task_id] = link
+        except Exception as e:  # noqa: BLE001 - the next check tries again
+            errors.append(f"{link}: {e}")
+    if merged:
+        with lock:
+            board = load_board()
+            moves = []
+            for task in board["tasks"]:
+                if task["status"] == "review" and task["id"] in merged and task.get("prLink") == merged[task["id"]]:
+                    order = next_order(board, "done")
+                    apply_status(task, "done")
+                    task["order"] = order
+                    task["updatedAt"] = now_iso()
+                    moves.append((task["id"], "review", "done"))
+            if moves:
+                save_board(board)
+                record_history(moves)
+    return errors
+
+
+def watch_merges(stop: threading.Event) -> None:
+    """Run finish_merged_tasks every minute until `stop` is set. The same problem is printed once."""
+    told = ""
+    while not stop.is_set():
+        try:
+            problem = "; ".join(finish_merged_tasks())
+        except Exception as e:  # noqa: BLE001 - the board must keep working
+            problem = str(e)
+        if problem and problem != told:
+            print(f"Merged tasks were not checked: {problem}", file=sys.stderr)
+        told = problem
+        stop.wait(MERGE_CHECK_SECONDS)
 
 
 def clean_task_input(data: dict) -> dict:
@@ -588,6 +639,7 @@ def main() -> None:
     args = parser.parse_args()
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     print(f"Highground Manager running at http://127.0.0.1:{args.port}  (Ctrl+C to stop)")
+    threading.Thread(target=watch_merges, args=(threading.Event(),), daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
