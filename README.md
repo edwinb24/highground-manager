@@ -153,7 +153,8 @@ To stop it, close the minimized "Highground Manager server" window (or press Ctr
 | Area | What it does |
 |---|---|
 | Backlog | All planned tasks, grouped by project. **To Dashboard →** sends a task to To Do. |
-| Dashboard | The page that opens first. Four columns: To Do, In Development, Reviewing and Done. Drag cards between columns or reorder them inside one. **← Backlog** on a To Do card sends it back. The bar on the left of a card has the color of its repo (`repoColors` in the settings; a repo that isn't listed gets a color from its name, and a task without a repo is grey). The repo's name is at the bottom right, next to the PR link, in a label with the same color. A card in Done shows the days until it moves to the Done Archive above the PR link. A canceled task shows in Done for 7 days too, with a reddish pink background and a **Canceled** tag. Reordering it inside Done keeps it canceled, and dragging it to another column reopens it. A card in Reviewing that a human reviews has light noise in its background, unless it has the stripes of a task that a human does. |
+| Dashboard | The page that opens first. Four columns: To Do, In Development, Reviewing and Done. Drag cards between columns or reorder them inside one. **← Backlog** on a To Do card sends it back. The bar on the left of a card has the color of its repo (`repoColors` in the settings; a repo that isn't listed gets a color from its name, and a task without a repo is grey). The repo's name is at the bottom right, next to the PR link, in a label with the same color. A card in Done shows the days until it moves to the Done Archive above the PR link. A card in Reviewing that a human reviews has light noise in its background, unless it has the stripes of a task that a human does. |
+| Merged tasks | A task in Reviewing moves to Done by itself, within about a minute, when GitHub has its change in the main branch. See [Merged tasks](#merged-tasks). |
 | Done Archive | Tasks that have been in Done for 7 days, grouped by project. **Reopen** sends one back to the backlog. |
 | Canceled | Tasks that were canceled: during development it turned out that they are no longer needed, or you decided to leave them. Open the task and click **Cancel Task**, which asks first (API: status `canceled`). A done or archived task doesn't show the button. Canceled tasks stay here, grouped by project and newest first, and never move to the Done Archive. **Reopen** sends one back to the backlog. |
 | Tags | Each task has a **project**, a **repo** and any number of **work types** (Frontend, Backend, DevOps, …). Type a new project, repo or work type and it's remembered. |
@@ -228,6 +229,17 @@ On this board, "In Progress" is **In Development** and "In Review" is **Reviewin
 | Reviewing | `review` | `reviewing`, `in_review`, `in-review`, `checking_for_review` |
 | Canceled | `canceled` | `cancelled`, `cancel` |
 
+## Merged tasks
+
+While the server runs, it checks the **PR link** of each task in Reviewing every minute, and moves the task to Done when the change is merged into the main branch (`mainBranch` in the settings):
+
+- **A pull request link** (`https://github.com/<owner>/<repo>/pull/<number>`): the pull request is merged into the main branch.
+- **A commit link** (`https://github.com/<owner>/<repo>/commit/<sha>`), for a change without a pull request: the main branch on GitHub contains that commit. A squash or rebase merge makes new commits, so link the pull request or the new commit instead.
+
+A merge into another branch, such as a release, moves nothing. Only the merge counts: open success criteria don't hold a task back. A task without one of these links stays until you move it. To work on a merged task again, move it to In Development, not to Reviewing.
+
+An open board shows the move when you return to its tab. The check needs `gh` (see [GitHub login](#github-login)). When it fails, the reason is in the server window, and the next check tries again.
+
 ## Data
 
 Everything is saved in `data/board.json`. Before each save, the previous version is copied to `data/board.backup.json`. Back up `data/` if you want history; it's a plain JSON file.
@@ -238,7 +250,7 @@ The Metrics page also uses these files in `data/`. All are plain text, one JSON 
 
 | File | Written by | Content |
 |---|---|---|
-| `status-history.jsonl` | `server.py` | One line for every status change (create, move, automatic archive): `{at, taskId, from, to}`. `from` is `null` for a new task. If this write fails, the board save still succeeds. |
+| `status-history.jsonl` | `server.py` | One line for every status change (create, move, merge, automatic archive): `{at, taskId, from, to}`. `from` is `null` for a new task. If this write fails, the board save still succeeds. |
 | `dependency-history.jsonl` | `server.py` | One line for every change to a task's blockers: `{at, taskId, added, removed, blockedBy, reason}`. `blockedBy` is the full list after the change. `reason` is `create`, `edit` or `blocker deleted`. A save that sends the same list writes nothing. If this write fails, the board save still succeeds. |
 | `events.jsonl` | `POST /api/events` | Review, gate, change, run, escape, retro and fix events (see "Event fields"). |
 | `issues-archive.jsonl` | `metrics.py` | A copy of the new lines from the weekly review's `issues.jsonl` and `batch.jsonl`, without duplicates. The folder is `reviewsDir` in the settings, or the environment variable `HIGHGROUND_REVIEWS_DIR`. Without one, nothing is copied. |
@@ -276,7 +288,7 @@ A wrong key or value gives a warning in the server window, and the default appli
 
 ## GitHub login
 
-The Metrics page and the collector read pull requests, commits and failed workflow runs with the `gh` CLI. They use the `gh` login of the account that runs the server. Without a login, the Metrics page says "gh is not logged in" and shows the last cached GitHub data.
+The Metrics page, the collector and the check for merged tasks read pull requests, commits and failed workflow runs with the `gh` CLI. They use the `gh` login of the account that runs the server. Without a login, the Metrics page says "gh is not logged in" and shows the last cached GitHub data.
 
 Run `gh auth login` once in a terminal, then click **Refresh** on the Metrics page. A token with read access to your repos is enough; for public repos, a fine-grained token with **Public repositories (read-only)** and no permissions will do. A refresh is skipped while the cache is less than 60 seconds old.
 
@@ -372,11 +384,13 @@ Make sure to replace `<task_id>` with the ID of the task that waits, and `<block
 ```
 server.py                 Local server and JSON API
 metrics.py                Calculates the metrics per week, logs events, copies review issues
+merges.py                 Asks GitHub whether a task's change is merged
 collect.py                Hourly collector
 haiku-instructions.md     Haiku's instructions
 test_collect.py           Tests for collect.py (python -m unittest test_collect)
 test_server.py            Tests for server.py (python -m unittest test_server)
 test_metrics.py           Tests for metrics.py (python -m unittest test_metrics)
+test_merges.py            Tests for the check for merged tasks (python -m unittest test_merges)
 settings.py               Reads data/settings.json
 testing_settings.py       Settings that the tests use instead of yours
 test_settings.py          Tests for settings.py and for a new user (python -m unittest test_settings)
