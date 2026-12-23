@@ -339,6 +339,8 @@ h1 {
 .cardCanceled .pr-link,
 .humanTask .card-foot .link-button { color: #7f4526; }
 
+.cardCanceled .card-foot { color: #4a414e; }
+
 .empty { color: var(--text-soft); font-style: italic; padding: 12px 3px; }
 
 /* Dialog */
@@ -494,7 +496,10 @@ fieldset { border: 0; padding: 0; margin: 0; display: grid; gap: 12px; }
 .cancelDialogTitle { margin: 0; font: 700 32px/1.1 var(--font); }
 .cancelDialogText { margin: 0; overflow-wrap: anywhere; }
 .cancelDialogActions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 15px; }
-.cancelDialogKeep { color: var(--ink); }
+
+/* A darker red than --danger, so that the text is readable on the light dialog */
+.dialogHeadActions .button.danger,
+.cancelDialogActions .button.danger { color: #a83a3a; border-color: #a83a3a; }
 
 .chartPatterns { position: absolute; }
 
