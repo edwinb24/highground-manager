@@ -44,8 +44,8 @@
 
     <main>
         <section class="page-head">
-            <p class="eyebrow" id="view-eyebrow">Planning</p>
-            <h1 id="view-title">Backlog</h1>
+            <p class="eyebrow" id="view-eyebrow">Sprint</p>
+            <h1 id="view-title">Dashboard</h1>
         </section>
 
         <section class="filters" aria-label="Filters">
@@ -118,6 +118,14 @@
                             <label class="size-small"><input type="radio" name="size" value="small"> Small</label>
                             <label class="size-medium"><input type="radio" name="size" value="medium"> Medium</label>
                             <label class="size-large"><input type="radio" name="size" value="large"> Large</label>
+                        </div>
+                    </fieldset>
+
+                    <fieldset>
+                        <legend>Done By</legend>
+                        <div class="size-picker">
+                            <label><input type="radio" name="doneBy" value="agent" checked> Agent</label>
+                            <label><input type="radio" name="doneBy" value="human"> Human</label>
                         </div>
                     </fieldset>
 

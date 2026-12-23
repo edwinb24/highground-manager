@@ -13,6 +13,8 @@ const VIEWS = {
     canceled: {eyebrow: 'History', title: 'Canceled'},
     metrics: {eyebrow: 'Insights', title: 'Metrics'},
 }
+// The view that opens when the address names none.
+const DEFAULT_VIEW = 'dashboard'
 const SIZES = {tiny: 'Tiny', small: 'Small', medium: 'Medium', large: 'Large'}
 const REVIEWERS = {human: {emoji: '🧑', name: 'Human'}, robot: {emoji: '🤖', name: 'Robot'}}
 const STATUS_NAMES = {backlog: 'Backlog', todo: 'To Do', development: 'In Development', review: 'Reviewing', done: 'Done', archived: 'Done Archive', canceled: 'Canceled'}
@@ -21,7 +23,7 @@ const FINISHED_STATUSES = ['done', 'archived', 'canceled']
 const ARCHIVE_DAYS = 7
 const DAY_MS = 24 * 60 * 60 * 1000
 
-const state = {board: {projects: [], repos: [], workTypes: [], tasks: [], settings: {repoColors: {}, reviewerBySize: {}}}, view: 'backlog', lastBoardView: 'backlog', editing: null, editable: false}
+const state = {board: {projects: [], repos: [], workTypes: [], tasks: [], settings: {repoColors: {}, reviewerBySize: {}}}, view: DEFAULT_VIEW, lastBoardView: DEFAULT_VIEW, editing: null, editable: false}
 const EMPTY_FILTERS = {text: '', project: '', repo: '', type: '', size: ''}
 const filters = {...EMPTY_FILTERS}
 
@@ -109,6 +111,9 @@ const PLAIN_WORD = /^["'(]*[a-z][a-z'’-]*[.,:;!?)"']*$/
 const titleCase = text => (text ?? '').split(' ')
     .map(word => PLAIN_WORD.test(word) && !state.board.repos.some(repo => word.includes(repo)) ? word.replace(/[a-z]/, letter => letter.toUpperCase()) : word)
     .join(' ')
+
+// A task that a person does has stripes in the color of its repo.
+const humanTaskClass = task => task.doneBy === 'human' ? ' humanTask' : ''
 
 const byOrder = (a, b) => (a.order ?? 0) - (b.order ?? 0)
 const sortNames = list => [...list].sort((a, b) => a.localeCompare(b, undefined, {sensitivity: 'base'}))
@@ -239,7 +244,7 @@ function renderList(container, tasks, {emptyText, metaFor, actionsFor}) {
         container.append(element('div', {class: 'group', style: projectHueStyle(project)},
             element('h2', {class: 'group-head'}, project, element('span', {class: 'count'}, `${projectTasks.length}`)),
             element('div', {class: 'rows'}, projectTasks.map(task =>
-                element('article', {class: 'row-card', onclick: () => openDialog(task)},
+                element('article', {class: `row-card${humanTaskClass(task)}`, style: repoColorStyle(task.repo), onclick: () => openDialog(task)},
                     element('div', {},
                         element('div', {class: 'title'}, codeLabel(task), titleCase(task.title)),
                         tagList(task),
@@ -351,9 +356,9 @@ function cardFoot(task) {
 }
 
 function card(task) {
-    const waitsForHuman = task.status === 'review' && task.reviewedBy === 'human'
+    const waitsForHuman = task.status === 'review' && task.reviewedBy === 'human' && task.doneBy !== 'human'
     const node = element('article', {
-        class: `card${waitsForHuman ? ' cardHumanReview' : ''}`,
+        class: `card${waitsForHuman ? ' cardHumanReview' : ''}${humanTaskClass(task)}`,
         style: repoColorStyle(task.repo),
         draggable: 'true',
         'data-id': task.id,
@@ -434,7 +439,7 @@ function renderFilters() {
 
 // ---------- Render ----------
 function render() {
-    const view = VIEWS[state.view] ? state.view : 'backlog'
+    const view = VIEWS[state.view] ? state.view : DEFAULT_VIEW
     $('#view-eyebrow').textContent = VIEWS[view].eyebrow
     $('#view-title').textContent = VIEWS[view].title
     document.querySelectorAll('.views a').forEach(link => link.classList.toggle('active', link.dataset.view === view))
@@ -668,7 +673,7 @@ function setEditable(editable) {
         field.readOnly = !editable
         field.placeholder = editable ? field.dataset.placeholder : '—'
     }
-    for (const field of [form.elements.status, ...form.elements.size, ...form.elements.reviewedBy]) field.disabled = !editable
+    for (const field of [form.elements.status, ...form.elements.size, ...form.elements.reviewedBy, ...form.elements.doneBy]) field.disabled = !editable
     $('#edit-task').hidden = editable
     for (const id of ['#task-title-field', '#add-type-row', '#dialog-foot']) $(id).hidden = !editable
     const link = editable ? null : prLink(task)
@@ -688,8 +693,9 @@ function openDialog(task = null) {
         project: filters.project,
         repo: filters.repo,
         size: SIZES[filters.size] ? filters.size : '',
+        doneBy: 'agent',
     }
-    for (const field of ['title', 'project', 'repo', 'size', 'reviewedBy', 'description', 'successCriteria', 'tests', 'prLink', 'status']) {
+    for (const field of ['title', 'project', 'repo', 'size', 'reviewedBy', 'doneBy', 'description', 'successCriteria', 'tests', 'prLink', 'status']) {
         form.elements[field].value = task ? (task[field] ?? '') : (defaults[field] ?? '')
     }
     dialogSize = form.elements.size.value
@@ -715,6 +721,7 @@ function readForm() {
         repo: form.elements.repo.value,
         size: form.elements.size.value,
         reviewedBy: form.elements.reviewedBy.value,
+        doneBy: form.elements.doneBy.value,
         description: form.elements.description.value,
         successCriteria: form.elements.successCriteria.value,
         tests: form.elements.tests.value,
@@ -884,7 +891,7 @@ function syncView() {
         openLinkedTask()
         return
     }
-    state.view = hash || 'backlog'
+    state.view = hash || DEFAULT_VIEW
     render()
 }
 

@@ -135,6 +135,35 @@ class ReviewerAndChecklistTests(ServerCase):
         self.assertEqual(self.patch(task, title="B", successCriteria="- Old text")[1]["successCriteria"], "- Old text")
 
 
+class DoneByTests(ServerCase):
+    def create(self, **fields):
+        return self.call("POST", "/api/tasks", {"title": "T", **fields})
+
+    def test_an_agent_does_a_new_task(self):
+        self.assertEqual(self.create()[1]["doneBy"], "agent")
+
+    def test_values(self):
+        task = self.create(doneBy="human")[1]
+        self.assertEqual(task["doneBy"], "human")
+        path = f"/api/tasks/{task['id']}"
+        for sent, saved in (("agent", "agent"), ("\U0001F9D1", "human"), ("robot", "agent"), ("Person", "human"), ("", "agent")):
+            self.assertEqual(self.call("PATCH", path, {"doneBy": sent})[1]["doneBy"], saved, sent)
+        self.assertEqual(self.call("PATCH", path, {"doneBy": "cat"})[0], 400)
+        self.assertEqual(self.create(doneBy="cat")[0], 400)
+
+    def test_another_change_keeps_it(self):
+        task = self.create(doneBy="human")[1]
+        self.assertEqual(self.call("PATCH", f"/api/tasks/{task['id']}", {"size": "tiny", "status": "done"})[1]["doneBy"], "human")
+
+    def test_old_task_without_the_field_reads_as_agent(self):
+        task = self.create()[1]
+        board = json.loads(server.DATA_FILE.read_text(encoding="utf-8"))
+        del board["tasks"][0]["doneBy"]
+        server.DATA_FILE.write_text(json.dumps(board), encoding="utf-8")
+        self.assertEqual(self.call("GET", f"/api/tasks/{task['id']}")[1]["doneBy"], "agent")
+        self.assertEqual(self.call("GET", "/api/board")[1]["tasks"][0]["doneBy"], "agent")
+
+
 class StatusHistoryTests(ServerCase):
     def test_create_records_null_from(self):
         _, task = self.call("POST", "/api/tasks", {"title": "A"})
