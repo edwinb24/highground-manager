@@ -360,7 +360,7 @@ dialog::backdrop { background: rgba(10, 6, 14, 0.78); }
 #task-form { display: grid; gap: 21px; padding: 33px 36px; }
 
 .taskFormColumns { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 21px 48px; align-items: start; }
-.taskFormColumn { display: grid; grid-template-columns: minmax(0, 1fr); gap: 21px; min-width: 0; }
+.taskFormColumn { display: grid; grid-template-columns: minmax(0, 1fr); gap: 21px; min-width: 0; overflow-wrap: anywhere; }
 
 .dialog-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 24px; }
 .dialogHeadActions { display: flex; align-items: center; gap: 21px; }
