@@ -110,6 +110,9 @@ const titleCase = text => (text ?? '').split(' ')
     .map(word => PLAIN_WORD.test(word) && !state.board.repos.some(repo => word.includes(repo)) ? word.replace(/[a-z]/, letter => letter.toUpperCase()) : word)
     .join(' ')
 
+// A task that a person does has stripes in the color of its repo.
+const humanTaskClass = task => task.doneBy === 'human' ? ' humanTask' : ''
+
 const byOrder = (a, b) => (a.order ?? 0) - (b.order ?? 0)
 const sortNames = list => [...list].sort((a, b) => a.localeCompare(b, undefined, {sensitivity: 'base'}))
 
@@ -239,7 +242,7 @@ function renderList(container, tasks, {emptyText, metaFor, actionsFor}) {
         container.append(element('div', {class: 'group', style: projectHueStyle(project)},
             element('h2', {class: 'group-head'}, project, element('span', {class: 'count'}, `${projectTasks.length}`)),
             element('div', {class: 'rows'}, projectTasks.map(task =>
-                element('article', {class: 'row-card', onclick: () => openDialog(task)},
+                element('article', {class: `row-card${humanTaskClass(task)}`, style: repoColorStyle(task.repo), onclick: () => openDialog(task)},
                     element('div', {},
                         element('div', {class: 'title'}, codeLabel(task), titleCase(task.title)),
                         tagList(task),
@@ -337,9 +340,9 @@ function cardFoot(task) {
 }
 
 function card(task) {
-    const waitsForHuman = task.status === 'review' && task.reviewedBy === 'human'
+    const waitsForHuman = task.status === 'review' && task.reviewedBy === 'human' && task.doneBy !== 'human'
     const node = element('article', {
-        class: `card${waitsForHuman ? ' cardHumanReview' : ''}`,
+        class: `card${waitsForHuman ? ' cardHumanReview' : ''}${humanTaskClass(task)}`,
         style: repoColorStyle(task.repo),
         draggable: 'true',
         'data-id': task.id,
@@ -653,7 +656,7 @@ function setEditable(editable) {
         field.readOnly = !editable
         field.placeholder = editable ? field.dataset.placeholder : '—'
     }
-    for (const field of [form.elements.status, ...form.elements.size, ...form.elements.reviewedBy]) field.disabled = !editable
+    for (const field of [form.elements.status, ...form.elements.size, ...form.elements.reviewedBy, ...form.elements.doneBy]) field.disabled = !editable
     $('#edit-task').hidden = editable
     for (const id of ['#task-title-field', '#add-type-row', '#dialog-foot']) $(id).hidden = !editable
     const link = editable ? null : prLink(task)
@@ -673,8 +676,9 @@ function openDialog(task = null) {
         project: filters.project,
         repo: filters.repo,
         size: SIZES[filters.size] ? filters.size : '',
+        doneBy: 'agent',
     }
-    for (const field of ['title', 'project', 'repo', 'size', 'reviewedBy', 'description', 'successCriteria', 'tests', 'prLink', 'status']) {
+    for (const field of ['title', 'project', 'repo', 'size', 'reviewedBy', 'doneBy', 'description', 'successCriteria', 'tests', 'prLink', 'status']) {
         form.elements[field].value = task ? (task[field] ?? '') : (defaults[field] ?? '')
     }
     dialogSize = form.elements.size.value
@@ -700,6 +704,7 @@ function readForm() {
         repo: form.elements.repo.value,
         size: form.elements.size.value,
         reviewedBy: form.elements.reviewedBy.value,
+        doneBy: form.elements.doneBy.value,
         description: form.elements.description.value,
         successCriteria: form.elements.successCriteria.value,
         tests: form.elements.tests.value,
