@@ -201,6 +201,20 @@ class StatusHistoryTests(ServerCase):
         _, got = self.call("GET", "/api/board")
         self.assertEqual(got["tasks"][0]["status"], "canceled")
 
+    def test_done_and_canceled_tasks_share_one_order(self):
+        for title, status in (("A", "done"), ("B", "todo"), ("C", "done")):
+            self.call("POST", "/api/tasks", {"title": title, "status": status})
+        _, board = self.call("GET", "/api/board")
+        self.call("PATCH", f"/api/tasks/{board['tasks'][1]['id']}", {"status": "canceled"})
+        self.call("POST", "/api/tasks", {"title": "D", "status": "done"})
+        _, board = self.call("GET", "/api/board")
+        self.assertEqual([t["title"] for t in sorted(board["tasks"], key=lambda t: t["order"])], ["A", "C", "B", "D"])
+
+    def test_a_new_order_keeps_a_canceled_task_canceled(self):
+        _, task = self.call("POST", "/api/tasks", {"title": "A", "status": "canceled"})
+        _, got = self.call("PATCH", f"/api/tasks/{task['id']}", {"order": 0.5})
+        self.assertEqual((got["status"], got["canceledAt"], got["order"]), ("canceled", task["canceledAt"], 0.5))
+
     def test_auto_archive_records_history(self):
         _, task = self.call("POST", "/api/tasks", {"title": "A", "status": "done"})
         board = json.loads((self.data / "board.json").read_text(encoding="utf-8"))

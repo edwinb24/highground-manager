@@ -12,7 +12,7 @@ const MetricsPage = (() => {
         performance: 'Performance', missing_test: 'Missing test', documentation: 'Documentation', out_of_scope: 'Out of scope',
     }
     const LEVELS = {architecture: 'Architecture', types_lint: 'Types or lint', test: 'Test', rule: 'Rule'}
-    const SIZE_TONES = {Tiny: 'tiny', Small: 'small', Medium: 'medium', Large: 'large'}
+    const SIZE_TONES = {Tiny: 'tiny', Small: 'small', Medium: 'medium', Large: 'large', Canceled: 'canceled'}
     const page = {container: null, open: false, timer: null, request: 0, controller: null, loading: false,
         payload: null, loadedAt: 0, failure: null, built: false, tab: 'summary', period: null}
     const parts = {}
@@ -117,7 +117,7 @@ const MetricsPage = (() => {
         const before = weeks[weeks.indexOf(page.period) - 1]
         const periods = [[page.period === ALL ? 'All weeks' : 'This week', page.period]]
         if (page.period !== ALL) periods.push(['The week before', before])
-        const box = card('Task sizes', {wide: true, note: 'The tasks that were closed, by size.'})
+        const box = card('Task sizes', {wide: true, note: 'The tasks that were closed, by size. A canceled task counts as Canceled, whatever its size.'})
         const row = node('div', 'metricsSizes')
         const columns = periods.map(([label, period]) => {
             const report = period ? reports[period].cost : {}
@@ -167,7 +167,7 @@ const MetricsPage = (() => {
     }
 
     function handReviewCard(report, stacked = false) {
-        const box = card('Tasks that you reviewed by hand', {note: 'Closed tasks, by whether you asked for a change.'})
+        const box = card('Tasks that you reviewed by hand', {note: 'Closed tasks, by whether you asked for a change. Canceled tasks are left out.'})
         if (report.failed) box.append(empty(report.failed))
         else if (!report.recorded) box.append(empty(`Your change requests were not recorded in ${periodName()}. ${startText('change')}`))
         else {
@@ -327,6 +327,7 @@ const MetricsPage = (() => {
                 {label: 'You requested a change', value: report.changed, tone: 'second'},
                 {label: 'You reviewed it, no change', value: report.clean, tone: 'third'},
                 {label: 'Did not need your review', value: report.unseen, tone: 'main'},
+                ...(report.canceled ? [{label: 'Canceled', value: report.canceled, tone: 'canceled'}] : []),
             ]}) : empty(`No task was closed in ${periodName()}.`))
             list.append(report.list.length
                 ? tableOf(['PR', 'What it is', 'Why it could not merge', 'Type of mistake'], report.list.map(pr => [
@@ -357,7 +358,7 @@ const MetricsPage = (() => {
             }))
             return box
         }
-        const canceledText = report.canceled ? ` ${report.canceled} of the closed tasks ${report.canceled === 1 ? 'was' : 'were'} canceled; their time and cost still count.` : ''
+        const canceledText = report.canceled ? ` ${report.canceled} of the closed tasks ${report.canceled === 1 ? 'was' : 'were'} canceled. Canceled tasks have their own group, whatever their size.` : ''
         const sizes = card('By task size', {wide: true, note: `${report.measured} of ${count(report.closed, 'closed task')} could be measured from the Claude logs.${canceledText}`})
         sizes.append(tableOf(['Size', 'Tasks closed', 'Measured', 'Average time', 'Average cost', 'Average tokens', 'Total cost'], report.sizes.map(size => [
             size.label, String(size.closed), String(size.measured), known(size.minutes) ? minutes(size.minutes) : '–', known(size.cost) ? money(size.cost) : '–',
@@ -368,7 +369,7 @@ const MetricsPage = (() => {
         if (report.list.length) {
             const tasks = card('Each measured task, most expensive first', {wide: true})
             tasks.append(tableOf(['Task', 'Size', 'Time', 'Cost', 'Tokens'], report.list.map(task => {
-                const link = node('a', 'metricsLink', `${task.code} ${task.title}${task.canceled ? ' (canceled)' : ''}`.trim())
+                const link = node('a', 'metricsLink', `${task.code} ${task.title}`.trim())
                 link.href = `#task/${encodeURIComponent(task.id)}`
                 return [link, task.size || '–', minutes(task.minutes), money(task.cost), tokens(task.tokens)]
             }), [2, 3, 4]))

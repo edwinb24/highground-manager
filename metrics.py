@@ -454,8 +454,8 @@ def closed_at(task: dict) -> str | None:
 def closed_tasks(ctx: dict) -> list[dict]:
     """The tasks that are Done, archived or canceled, with the day they were closed.
 
-    A canceled task counts like any other closed task, so its errors, reviews and costs stay in every tab;
-    "canceled" marks it, so the page can say how many of the closed tasks were canceled.
+    A canceled task counts in every total, so its errors, time and cost stay. "canceled" marks it, because
+    a statistic that splits the tasks into groups puts it in a group of its own (see size_group and reviews_tab).
     """
     out = []
     for task in ctx["board"].get("tasks", []):
@@ -464,6 +464,11 @@ def closed_tasks(ctx: dict) -> list[dict]:
             out.append({**task, "day": local_day(at, ctx["zone"]), "key": pr_number_from_link(task.get("prLink", "")),
                         "canceled": task.get("status") == "canceled"})
     return out
+
+
+def size_group(task: dict) -> str:
+    """The group of a closed task in the statistics by size: "canceled" for a canceled task, whatever its size."""
+    return "canceled" if task["canceled"] else task.get("size") or ""
 
 
 def pr_index(ctx: dict) -> dict:
@@ -628,7 +633,8 @@ def merge_tab(data: dict, weeks: set) -> dict:
     decisions = auto_decisions(data, weeks)
     stopped = [e for e in decisions.values() if e["decision"] == "stop"]
     stopped.sort(key=lambda e: e["at"], reverse=True)
-    reviewed = [t for t in in_weeks(data["closed"], recorded_weeks(weeks, data["starts"]["change"])) if t.get("reviewedBy") == "human"]
+    reviewed = [t for t in in_weeks(data["closed"], recorded_weeks(weeks, data["starts"]["change"]))
+                if t.get("reviewedBy") == "human" and not t["canceled"]]
     repos = []
     for repo in data["repos"]:
         marked = [e for key, e in decisions.items() if key[0] == repo]
@@ -679,13 +685,15 @@ def review_loops(data: dict, weeks: set) -> list[dict]:
 
 def reviews_tab(data: dict, weeks: set) -> dict:
     tasks = in_weeks(data["closed"], recorded_weeks(weeks, data["starts"]["change"]))
-    changed = sum(data["was_changed"](t) for t in tasks)
-    unseen = sum(t.get("reviewedBy") != "human" and not data["was_changed"](t) for t in tasks)
+    finished = [t for t in tasks if not t["canceled"]]
+    changed = sum(data["was_changed"](t) for t in finished)
+    unseen = sum(t.get("reviewedBy") != "human" and not data["was_changed"](t) for t in finished)
     requests = sorted(in_weeks(data["changes"], weeks), key=lambda c: c["at"], reverse=True)
     loops = sorted(review_loops(data, weeks), key=lambda item: -item["loops"])
     return {
         "recorded": bool(recorded_weeks(weeks, data["starts"]["change"])),
-        "tasks": len(tasks), "changed": changed, "unseen": unseen, "clean": len(tasks) - changed - unseen,
+        "tasks": len(tasks), "changed": changed, "unseen": unseen, "clean": len(finished) - changed - unseen,
+        "canceled": len(tasks) - len(finished),
         "list": [{**pr_view(data["prs"], c["repo"], c["pr"]), "reason": c["reason"], "category": c.get("category") or ""} for c in requests],
         "loops": {"average": round(sum(i["loops"] for i in loops) / len(loops), 1) if loops else None, "list": loops},
     }
@@ -707,18 +715,18 @@ def task_costs(events: list[dict], tasks: list[dict]) -> dict:
 
 def cost_tab(data: dict, weeks: set) -> dict:
     tasks = in_weeks(data["closed"], weeks)
-    rows = [{"code": t.get("code") or "", "title": t.get("title") or "", "size": t.get("size") or "", "id": t["id"],
-             "canceled": bool(t.get("canceled")), **data["costs"][t["id"]]} for t in tasks if t["id"] in data["costs"]]
+    rows = [{"code": t.get("code") or "", "title": t.get("title") or "", "size": size_group(t), "id": t["id"],
+             **data["costs"][t["id"]]} for t in tasks if t["id"] in data["costs"]]
     sizes = []
-    for size in (*SIZES, ""):
+    for size in (*SIZES, "canceled", ""):
         mine = [r for r in rows if r["size"] == size]
-        closed = sum((t.get("size") or "") == size for t in tasks)
-        if not size and not closed:
+        closed = sum(size_group(t) == size for t in tasks)
+        if size not in SIZES and not closed:
             continue
         sizes.append({"label": size.capitalize() or "Not sized", "closed": closed, "measured": len(mine),
                       **{key: sum(r[key] for r in mine) / len(mine) if mine else None for key in ("minutes", "cost", "tokens")},
                       "totalCost": sum(r["cost"] for r in mine) if mine else None})
-    return {"closed": len(tasks), "canceled": sum(bool(t.get("canceled")) for t in tasks), "measured": len(rows), "sizes": sizes,
+    return {"closed": len(tasks), "canceled": sum(t["canceled"] for t in tasks), "measured": len(rows), "sizes": sizes,
             "list": sorted(rows, key=lambda r: -r["cost"])}
 
 

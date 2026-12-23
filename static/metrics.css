@@ -239,6 +239,9 @@
 .metricsTone-medium { background: #a8791f; }
 .metricsTone-large { background: #a83a3a; }
 .metricsTone-none { background: #7d747f; }
+/* Canceled tasks. The stripes keep the pink apart from the green and the grey for a colour-blind reader. */
+.metricsTone-canceled { background: repeating-linear-gradient(135deg, #bf5f84 0 4px, #e2b0c2 4px 6px); }
+.metricsFill-canceled { fill: url("#canceled-stripes"); }
 .metricsFill-tiny { fill: #2a62a3; }
 .metricsFill-small { fill: #2a9a6c; }
 .metricsFill-medium { fill: #a8791f; }

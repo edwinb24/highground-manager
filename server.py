@@ -60,6 +60,8 @@ TEXT_FIELDS = ("title", "description", "successCriteria", "tests", "prLink", "pr
 TASK_FIELDS = TEXT_FIELDS + ("workTypes", "status", "order", "blockedBy")
 # A blocker stops blocking once it reaches one of these statuses. A canceled task is no longer needed.
 FINISHED_STATUSES = ("done", "archived", "canceled")
+# The statuses that the Done column shows.
+DONE_COLUMN = ("done", "canceled")
 
 DEFAULT_BOARD = {
     "projects": [],
@@ -244,7 +246,9 @@ def remember_tags(board: dict, task: dict) -> None:
 
 
 def next_order(board: dict, status: str) -> float:
-    orders = [t.get("order", 0) for t in board["tasks"] if t["status"] == status]
+    """The order that puts a task last. The Done column also shows canceled tasks, so these two share one order."""
+    shared = DONE_COLUMN if status in DONE_COLUMN else (status,)
+    orders = [t.get("order", 0) for t in board["tasks"] if t["status"] in shared]
     return (max(orders) + 1) if orders else 1
 
 

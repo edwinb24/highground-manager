@@ -133,6 +133,12 @@ function matchesFilters(task) {
     return true
 }
 
+// The column of a task on the dashboard. A canceled task stays in Done as long as a done task does.
+function columnOf(task) {
+    if (task.status !== 'canceled') return task.status
+    return daysInDone(task) > 0 ? 'done' : null
+}
+
 function tasksWith(status) {
     return state.board.tasks.filter(task => task.status === status && matchesFilters(task))
 }
@@ -156,9 +162,11 @@ function formatDate(iso) {
     return new Date(iso).toLocaleDateString(undefined, {month: 'short', day: 'numeric', year: 'numeric'})
 }
 
-function daysUntilArchive(task) {
-    if (!task.doneAt) return ARCHIVE_DAYS
-    const remaining = ARCHIVE_DAYS * DAY_MS - (Date.now() - new Date(task.doneAt).getTime())
+// The days that a done or canceled task still stays in the Done column.
+function daysInDone(task) {
+    const closedAt = task.status === 'canceled' ? task.canceledAt : task.doneAt
+    if (!closedAt) return ARCHIVE_DAYS
+    const remaining = ARCHIVE_DAYS * DAY_MS - (Date.now() - new Date(closedAt).getTime())
     return Math.max(0, Math.ceil(remaining / DAY_MS))
 }
 
@@ -207,10 +215,12 @@ function blockedTag(task) {
     return element('span', {class: 'tagBlocked', title: 'A task it depends on is not done yet'}, 'Blocked')
 }
 
+const canceledTag = task => task.status === 'canceled' ? element('span', {class: 'tagCanceled'}, 'Canceled') : null
+
 // Dashboard cards show the size and the reviewer at the top and the repo at the bottom instead.
 function tagList(task, {onCard = false} = {}) {
     return element('div', {class: 'tags'},
-        onCard ? null : blockedTag(task),
+        onCard ? canceledTag(task) : blockedTag(task),
         onCard ? null : sizeTag(task),
         onCard ? null : reviewerTag(task),
         onCard ? null : repoTag(task),
@@ -305,7 +315,7 @@ function renderDashboard() {
     const container = $('#view-dashboard')
     container.replaceChildren()
     for (const column of COLUMNS) {
-        const tasks = tasksWith(column.status).sort(byOrder)
+        const tasks = state.board.tasks.filter(task => columnOf(task) === column.status && matchesFilters(task)).sort(byOrder)
         const cards = element('div', {class: 'cards'}, tasks.length ? tasks.map(card) : emptyMessage('No tasks'))
         const columnNode = element('section', {class: 'column', 'data-status': column.status},
             element('div', {class: 'column-head'}, column.title, element('span', {class: 'count'}, `${tasks.length}`)),
@@ -334,7 +344,9 @@ function renderDashboard() {
 }
 
 function cardFoot(task) {
-    const days = `${daysUntilArchive(task)} day${daysUntilArchive(task) === 1 ? '' : 's'}`
+    const inDone = columnOf(task) === 'done'
+    const days = `${daysInDone(task)} day${daysInDone(task) === 1 ? '' : 's'}`
+    const daysTitle = task.status === 'canceled' ? `Leaves the Dashboard in ${days} and stays in Canceled` : `Moves to the Done Archive in ${days}`
     const links = [
         repoTag(task),
         prLink(task),
@@ -348,9 +360,9 @@ function cardFoot(task) {
             }, '← Backlog')
             : null,
     ].filter(Boolean)
-    if (task.status !== 'done' && !links.length) return null
+    if (!inDone && !links.length) return null
     return element('div', {class: 'card-foot'},
-        task.status === 'done' ? element('span', {class: 'cardFootDays', title: `Moves to the Done Archive in ${days}`}, days) : null,
+        inDone ? element('span', {class: 'cardFootDays', title: daysTitle}, days) : null,
         links.length ? element('div', {class: 'foot-links'}, links) : null,
     )
 }
@@ -358,7 +370,7 @@ function cardFoot(task) {
 function card(task) {
     const waitsForHuman = task.status === 'review' && task.reviewedBy === 'human' && task.doneBy !== 'human'
     const node = element('article', {
-        class: `card${waitsForHuman ? ' cardHumanReview' : ''}${humanTaskClass(task)}`,
+        class: `card${waitsForHuman ? ' cardHumanReview' : ''}${task.status === 'canceled' ? ' cardCanceled' : ''}${humanTaskClass(task)}`,
         style: repoColorStyle(task.repo),
         draggable: 'true',
         'data-id': task.id,
@@ -413,9 +425,11 @@ function dropTask(id, status, columnTasks, beforeId) {
     else if (previous) order = previous.order + 1
     else if (next) order = next.order - 1
     else order = 1
-    if (task.status === status && task.order === order) return
+    // A move inside a column changes the order only, so a canceled task in Done stays canceled.
+    const sameColumn = columnOf(task) === status
+    if (sameColumn && task.order === order) return
     const column = COLUMNS.find(item => item.status === status)
-    updateTask(id, {status, order}, task.status === status ? null : `Moved to ${column.title}`)
+    updateTask(id, sameColumn ? {order} : {status, order}, sameColumn ? null : `Moved to ${column.title}`)
 }
 
 // ---------- Filters ----------
@@ -675,6 +689,7 @@ function setEditable(editable) {
     }
     for (const field of [form.elements.status, ...form.elements.size, ...form.elements.reviewedBy, ...form.elements.doneBy]) field.disabled = !editable
     $('#edit-task').hidden = editable
+    $('#cancel-task').hidden = editable || FINISHED_STATUSES.includes(task.status)
     for (const id of ['#task-title-field', '#add-type-row', '#dialog-foot']) $(id).hidden = !editable
     const link = editable ? null : prLink(task)
     form.elements.prLink.hidden = Boolean(link)
@@ -759,7 +774,7 @@ $('#edit-task').addEventListener('click', () => {
 
 // A task link (#task/<id>) shows the view the task is in and opens it.
 const OWN_VIEWS = {backlog: 'backlog', archived: 'archive', canceled: 'canceled'}
-const viewForStatus = status => OWN_VIEWS[status] || 'dashboard'
+const viewFor = task => COLUMNS.some(column => column.status === columnOf(task)) ? 'dashboard' : OWN_VIEWS[task.status]
 
 function openLinkedTask() {
     const id = state.linkedTaskId
@@ -771,7 +786,7 @@ function openLinkedTask() {
         toast(`Task ${id} was not found`)
         return
     }
-    state.view = viewForStatus(task.status)
+    state.view = viewFor(task)
     render()
     openDialog(task)
 }
@@ -839,6 +854,25 @@ $('#delete-task').addEventListener('click', async () => {
         await api('DELETE', `tasks/${encodeURIComponent(task.id)}`)
         dialog.close()
         toast('Task deleted')
+        await loadBoard()
+    } catch (error) {
+        toast(error.message)
+    }
+})
+
+// Its own dialog, because the "Cancel" button of confirm() would mean "keep the task" here.
+const cancelDialog = $('#cancel-dialog')
+$('#cancel-task').addEventListener('click', () => {
+    $('#cancel-dialog-text').textContent = `"${codedTitle(state.editing)}" moves to Done and is marked as canceled. The metrics count it as canceled, not under its size.`
+    cancelDialog.returnValue = ''
+    cancelDialog.showModal()
+})
+cancelDialog.addEventListener('close', async () => {
+    if (cancelDialog.returnValue !== 'cancel') return
+    try {
+        await api('PATCH', `tasks/${encodeURIComponent(state.editing.id)}`, {status: 'canceled'})
+        dialog.close()
+        toast('Task canceled')
         await loadBoard()
     } catch (error) {
         toast(error.message)

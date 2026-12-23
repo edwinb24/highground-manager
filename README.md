@@ -1,6 +1,6 @@
 # Highground Manager
 
-A local scrum board. Tasks start in the **Backlog**, move to the **Dashboard** (To Do → In Development → Reviewing → Done), and leave Done for the **Done Archive** 7 days after they got there. A task that is no longer needed goes to **Canceled** instead.
+A local scrum board. Tasks start in the **Backlog**, move to the **Dashboard** (To Do → In Development → Reviewing → Done), and leave Done for the **Done Archive** 7 days after they got there. A task that is no longer needed is **canceled**: it shows in Done with a reddish pink background for 7 days, and then stays in **Canceled**.
 
 Nothing to install: it runs on the Python standard library and a plain HTML/CSS/JS page.
 
@@ -153,9 +153,9 @@ To stop it, close the minimized "Highground Manager server" window (or press Ctr
 | Area | What it does |
 |---|---|
 | Backlog | All planned tasks, grouped by project. **To Dashboard →** sends a task to To Do. |
-| Dashboard | The page that opens first. Four columns: To Do, In Development, Reviewing and Done. Drag cards between columns or reorder them inside one. **← Backlog** on a To Do card sends it back. The bar on the left of a card has the color of its repo (`repoColors` in the settings; a repo that isn't listed gets a color from its name, and a task without a repo is grey). The repo's name is at the bottom right, next to the PR link, in a label with the same color. A card in Done shows the days until it moves to the Done Archive above the PR link. A card in Reviewing that a human reviews has light noise in its background, unless it has the stripes of a task that a human does. |
+| Dashboard | The page that opens first. Four columns: To Do, In Development, Reviewing and Done. Drag cards between columns or reorder them inside one. **← Backlog** on a To Do card sends it back. The bar on the left of a card has the color of its repo (`repoColors` in the settings; a repo that isn't listed gets a color from its name, and a task without a repo is grey). The repo's name is at the bottom right, next to the PR link, in a label with the same color. A card in Done shows the days until it moves to the Done Archive above the PR link. A canceled task shows in Done for 7 days too, with a reddish pink background and a **Canceled** tag. Reordering it inside Done keeps it canceled, and dragging it to another column reopens it. A card in Reviewing that a human reviews has light noise in its background, unless it has the stripes of a task that a human does. |
 | Done Archive | Tasks that have been in Done for 7 days, grouped by project. **Reopen** sends one back to the backlog. |
-| Canceled | Tasks that were canceled: during development it turned out that they are no longer needed, or you decided to leave them. Set the status **Canceled** in the task dialog (API: `canceled`). They stay here, grouped by project and newest first, and never move to the Done Archive. **Reopen** sends one back to the backlog. |
+| Canceled | Tasks that were canceled: during development it turned out that they are no longer needed, or you decided to leave them. Open the task and click **Cancel Task**, which asks first (API: status `canceled`). A done or archived task doesn't show the button. Canceled tasks stay here, grouped by project and newest first, and never move to the Done Archive. **Reopen** sends one back to the backlog. |
 | Tags | Each task has a **project**, a **repo** and any number of **work types** (Frontend, Backend, DevOps, …). Type a new project, repo or work type and it's remembered. |
 | Size | Each task can be sized **Tiny**, **Small**, **Medium** or **Large**, or left unsized. Cards and backlog rows show the size as a coloured tag (blue, green, amber, red). |
 | Reviewed by | Who reviews the change: 🧑 (human) or 🤖 (robot). A new size sets it from `reviewerBySize` in the settings; without settings, a human reviews every size. You or an agent can change it. Cards and backlog rows show the emoji. |
@@ -167,7 +167,7 @@ To stop it, close the minimized "Highground Manager server" window (or press Ctr
 | Sidebar | Hidden by default. Open it with the menu button. **Task Dashboard** opens the four task pages (Backlog, Dashboard, Done Archive, Canceled); **Metrics** sits under it. |
 | Metrics | Six tabs for one week, or for all weeks: **Summary**, **Errors**, **Auto-merge**, **Reviews**, **Time and cost** and **Retro** (see [Metrics](#metrics)). The page refreshes when it opens and every 5 minutes while it stays open. |
 
-Click any task to open it. It opens read-only: the pencil at the top right makes the fields editable and shows **Save** and **Delete**. A click on the background closes the task, and asks first when there are unsaved changes.
+Click any task to open it. It opens read-only: the pencil at the top right makes the fields editable and shows **Save** and **Delete**. An open task also shows **Cancel Task**. A click on the background closes the task, and asks first when there are unsaved changes.
 
 The pages show task titles with a capital on each word. The stored title doesn't change, and repo names and words such as `next/font` or `main.tsx` stay as they are.
 
@@ -175,7 +175,7 @@ The pages show task titles with a capital on each word. The stored title doesn't
 
 The page opens on the latest week that has data. Weeks start on Monday, in the time zone of the computer that runs the server. "Not recorded" means that nobody logged that kind of data yet, and 0 means that it was logged and nothing happened.
 
-A closed task is one that reached Done (on the day it got there) or was canceled (on its `canceledAt` day). A canceled task counts like any other closed task: its errors, reviews, merges, time and cost stay in every tab. The summary says how many of the closed tasks were canceled ("3 tasks were closed (1 canceled)"), and the cost list marks them "(canceled)".
+A closed task is one that reached Done (on the day it got there) or was canceled (on its `canceledAt` day). A canceled task stays in the totals: closed tasks, errors, time and cost. Every statistic that splits the tasks into groups counts it as **Canceled** and never under its size: the pies and the table of task sizes, the time and cost by size, and the tasks by what your review asked for. The numbers about tasks that you reviewed by hand leave it out. The summary says how many of the closed tasks were canceled ("3 tasks were closed (1 canceled)").
 
 | Tab | What it shows |
 |---|---|
