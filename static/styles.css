@@ -360,7 +360,7 @@ dialog::backdrop { background: rgba(10, 6, 14, 0.78); }
 #task-form { display: grid; gap: 21px; padding: 33px 36px; }
 
 .taskFormColumns { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 21px 48px; align-items: start; }
-.taskFormColumn { display: grid; gap: 21px; min-width: 0; }
+.taskFormColumn { display: grid; grid-template-columns: minmax(0, 1fr); gap: 21px; min-width: 0; }
 
 .dialog-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 24px; }
 .dialogHeadActions { display: flex; align-items: center; gap: 21px; }
@@ -393,7 +393,8 @@ dialog::backdrop { background: rgba(10, 6, 14, 0.78); }
 /* Two fields side by side, or stacked when the longest repo name doesn't fit */
 #task-form .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); gap: 18px; }
 
-fieldset { border: 0; padding: 0; margin: 0; display: grid; gap: 12px; }
+/* A fieldset is as wide as its longest content by default, such as a task title in the list of blockers */
+fieldset { border: 0; padding: 0; margin: 0; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 
 .chip-picker { display: flex; flex-wrap: wrap; gap: 9px; }
 
@@ -499,6 +500,7 @@ fieldset { border: 0; padding: 0; margin: 0; display: grid; gap: 12px; }
 
 /* A darker red than --danger, so that the text is readable on the light dialog */
 .dialogHeadActions .button.danger,
+.dialog-foot .button.danger,
 .cancelDialogActions .button.danger { color: #a83a3a; border-color: #a83a3a; }
 
 .chartPatterns { position: absolute; }
