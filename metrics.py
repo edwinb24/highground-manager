@@ -442,12 +442,27 @@ def plain_title(title: str) -> str:
     return re.sub(r"^(?:(?:TINY|SMALL) - )?(?:\[[^\]]*\]\s*)?", "", title or "")
 
 
+def closed_at(task: dict) -> str | None:
+    """When a task was closed: the time it reached Done, or the time it was canceled. None while it is open."""
+    if task.get("status") in ("done", "archived"):
+        return task.get("doneAt")
+    if task.get("status") == "canceled":
+        return task.get("canceledAt")
+    return None
+
+
 def closed_tasks(ctx: dict) -> list[dict]:
-    """The tasks that are Done or archived, with the day they were closed."""
+    """The tasks that are Done, archived or canceled, with the day they were closed.
+
+    A canceled task counts like any other closed task, so its errors, reviews and costs stay in every tab;
+    "canceled" marks it, so the page can say how many of the closed tasks were canceled.
+    """
     out = []
     for task in ctx["board"].get("tasks", []):
-        if task.get("status") in ("done", "archived") and task.get("doneAt"):
-            out.append({**task, "day": local_day(task["doneAt"], ctx["zone"]), "key": pr_number_from_link(task.get("prLink", ""))})
+        at = closed_at(task)
+        if at:
+            out.append({**task, "day": local_day(at, ctx["zone"]), "key": pr_number_from_link(task.get("prLink", "")),
+                        "canceled": task.get("status") == "canceled"})
     return out
 
 
@@ -693,7 +708,7 @@ def task_costs(events: list[dict], tasks: list[dict]) -> dict:
 def cost_tab(data: dict, weeks: set) -> dict:
     tasks = in_weeks(data["closed"], weeks)
     rows = [{"code": t.get("code") or "", "title": t.get("title") or "", "size": t.get("size") or "", "id": t["id"],
-             **data["costs"][t["id"]]} for t in tasks if t["id"] in data["costs"]]
+             "canceled": bool(t.get("canceled")), **data["costs"][t["id"]]} for t in tasks if t["id"] in data["costs"]]
     sizes = []
     for size in (*SIZES, ""):
         mine = [r for r in rows if r["size"] == size]
@@ -703,7 +718,8 @@ def cost_tab(data: dict, weeks: set) -> dict:
         sizes.append({"label": size.capitalize() or "Not sized", "closed": closed, "measured": len(mine),
                       **{key: sum(r[key] for r in mine) / len(mine) if mine else None for key in ("minutes", "cost", "tokens")},
                       "totalCost": sum(r["cost"] for r in mine) if mine else None})
-    return {"closed": len(tasks), "measured": len(rows), "sizes": sizes, "list": sorted(rows, key=lambda r: -r["cost"])}
+    return {"closed": len(tasks), "canceled": sum(bool(t.get("canceled")) for t in tasks), "measured": len(rows), "sizes": sizes,
+            "list": sorted(rows, key=lambda r: -r["cost"])}
 
 
 def retro_tab(data: dict, weeks: set) -> dict:
@@ -732,8 +748,10 @@ def counted(number: int, one: str) -> str:
     return f"{number or 'no'} {one}{'' if number == 1 else 's'}"
 
 
-def task_sentence(tasks: int, before: int | None) -> str:
+def task_sentence(tasks: int, before: int | None, canceled: int = 0) -> str:
     text = f"{counted(tasks, 'task').capitalize()} {'was' if tasks == 1 else 'were'} closed"
+    if canceled:
+        text += f" ({canceled} canceled)"
     if before is None:
         return f"{text}."
     if tasks == before:
@@ -807,10 +825,10 @@ def other_sentences(report: dict, before: dict) -> list[tuple[float, str]]:
     return out
 
 
-def overview(report: dict, before: dict | None, tasks: int, tasks_before: int | None, running: bool) -> str:
+def overview(report: dict, before: dict | None, tasks: int, tasks_before: int | None, running: bool, canceled: int = 0) -> str:
     """The most important results of a period in a few sentences: tasks, errors, and the three others that changed most."""
     others = sorted(other_sentences(report, before or {}), key=lambda item: -item[0])[:3]
-    parts = [task_sentence(tasks, tasks_before), *error_sentences(report["errors"], before and before["errors"]), *(text for _, text in others)]
+    parts = [task_sentence(tasks, tasks_before, canceled), *error_sentences(report["errors"], before and before["errors"]), *(text for _, text in others)]
     return " ".join([*parts, *(["This week is not over yet."] if running else [])])
 
 
@@ -860,17 +878,18 @@ def compute_report(ctx: dict) -> dict:
     reports = {week.isoformat(): report_for(data, {week}) for week in weeks}
     reports["all"] = report_for(data, set(weeks))
     totals = [len(in_weeks(closed, {week})) for week in weeks]
+    canceled = [sum(bool(t["canceled"]) for t in in_weeks(closed, {week})) for week in weeks]
     for index, week in enumerate(weeks):
         before = reports[weeks[index - 1].isoformat()] if index else None
         reports[week.isoformat()]["overview"] = safe_overview(
-            reports[week.isoformat()], before, totals[index], totals[index - 1] if index else None, week == weeks[-1])
-    reports["all"]["overview"] = safe_overview(reports["all"], None, sum(totals), None, False)
+            reports[week.isoformat()], before, totals[index], totals[index - 1] if index else None, week == weeks[-1], canceled[index])
+    reports["all"]["overview"] = safe_overview(reports["all"], None, sum(totals), None, False, sum(canceled))
     trend = []
     for week in weeks:
         tab = reports[week.isoformat()]["errors"]
         tasks = len(in_weeks(closed, {week}))
         found = tab["errors"] if tab.get("recorded") else None
-        trend.append({"week": week.isoformat(), "tasks": tasks, "errors": found,
+        trend.append({"week": week.isoformat(), "tasks": tasks, "canceled": sum(bool(t["canceled"]) for t in in_weeks(closed, {week})), "errors": found,
                       "perTask": None if found is None else ratio(found, tasks), "perCommit": tab.get("perCommit")})
     return {"weeks": [week.isoformat() for week in weeks], "defaultWeek": weeks[-1].isoformat(),
             "recordedFrom": {kind: start.isoformat() if start else None for kind, start in data["starts"].items()},

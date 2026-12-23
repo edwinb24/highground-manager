@@ -1,6 +1,6 @@
 # Highground Manager
 
-A local scrum board. Tasks start in the **Backlog**, move to the **Dashboard** (To Do → In Development → Reviewing → Done), and leave Done for the **Done Archive** 7 days after they got there.
+A local scrum board. Tasks start in the **Backlog**, move to the **Dashboard** (To Do → In Development → Reviewing → Done), and leave Done for the **Done Archive** 7 days after they got there. A task that is no longer needed goes to **Canceled** instead.
 
 Nothing to install: it runs on the Python standard library and a plain HTML/CSS/JS page.
 
@@ -153,16 +153,18 @@ To stop it, close the minimized "Highground Manager server" window (or press Ctr
 | Area | What it does |
 |---|---|
 | Backlog | All planned tasks, grouped by project. **To Dashboard →** sends a task to To Do. |
-| Dashboard | Four columns: To Do, In Development, Reviewing and Done. Drag cards between columns or reorder them inside one. **← Backlog** on a To Do card sends it back. The bar on the left of a card has the color of its repo (`repoColors` in the settings; a repo that isn't listed gets a color from its name, and a task without a repo is grey). The repo's name is at the bottom right, next to the PR link, in a label with the same color. A card in Done shows the days until it moves to the Done Archive above the PR link. A card in Reviewing that a human reviews has light noise in its background. |
+| Dashboard | The page that opens first. Four columns: To Do, In Development, Reviewing and Done. Drag cards between columns or reorder them inside one. **← Backlog** on a To Do card sends it back. The bar on the left of a card has the color of its repo (`repoColors` in the settings; a repo that isn't listed gets a color from its name, and a task without a repo is grey). The repo's name is at the bottom right, next to the PR link, in a label with the same color. A card in Done shows the days until it moves to the Done Archive above the PR link. A card in Reviewing that a human reviews has light noise in its background, unless it has the stripes of a task that a human does. |
 | Done Archive | Tasks that have been in Done for 7 days, grouped by project. **Reopen** sends one back to the backlog. |
+| Canceled | Tasks that were canceled: during development it turned out that they are no longer needed, or you decided to leave them. Set the status **Canceled** in the task dialog (API: `canceled`). They stay here, grouped by project and newest first, and never move to the Done Archive. **Reopen** sends one back to the backlog. |
 | Tags | Each task has a **project**, a **repo** and any number of **work types** (Frontend, Backend, DevOps, …). Type a new project, repo or work type and it's remembered. |
 | Size | Each task can be sized **Tiny**, **Small**, **Medium** or **Large**, or left unsized. Cards and backlog rows show the size as a coloured tag (blue, green, amber, red). |
 | Reviewed by | Who reviews the change: 🧑 (human) or 🤖 (robot). A new size sets it from `reviewerBySize` in the settings; without settings, a human reviews every size. You or an agent can change it. Cards and backlog rows show the emoji. |
+| Done by | Who does the task: an **agent** or a **human**. A new task is for an agent. A task for a human, such as a payment or a login that only you can do, has light diagonal stripes in the color of its repo, on the Dashboard, in the Backlog and in the Done Archive. |
 | Task code | Each task has a code before its title: the first letter of its repo and a number, such as **B10** for a task of the repo `blog`. A task without a repo, or with several (`a, b`), shows a number only, such as **7**. Each letter counts up on its own (B10, then B11), and so do the number-only codes. |
-| Blocked by | The tasks that must be done before a task can start. Dashboard cards show 🚫 and the codes of the blockers that are not Done yet, such as **🚫 B3, B4**. Backlog rows show a red **Blocked** tag. The task dialog lists each blocker with its status, the tasks that this task **Blocks**, and when its blockers last changed. A blocked task can still move between columns: the tag is a warning. |
-| Filters | Search plus project, repo, work-type and size filters, shared by all three views. The size filter also has **Not sized**, to find tasks that still need a size. |
+| Blocked by | The tasks that must be done before a task can start. Dashboard cards show 🚫 and the codes of the blockers that are not Done or Canceled yet, such as **🚫 B3, B4**. Backlog rows show a red **Blocked** tag. The task dialog lists each blocker with its status, the tasks that this task **Blocks**, and when its blockers last changed. A blocked task can still move between columns: the tag is a warning. |
+| Filters | Search plus project, repo, work-type and size filters, shared by all four task views (Backlog, Dashboard, Done Archive, Canceled). The size filter also has **Not sized**, to find tasks that still need a size. |
 
-| Sidebar | Hidden by default. Open it with the menu button. **Task Dashboard** opens the three task pages (Backlog, Dashboard, Done Archive); **Metrics** sits under it. |
+| Sidebar | Hidden by default. Open it with the menu button. **Task Dashboard** opens the four task pages (Backlog, Dashboard, Done Archive, Canceled); **Metrics** sits under it. |
 | Metrics | Six tabs for one week, or for all weeks: **Summary**, **Errors**, **Auto-merge**, **Reviews**, **Time and cost** and **Retro** (see [Metrics](#metrics)). The page refreshes when it opens and every 5 minutes while it stays open. |
 
 Click any task to open it. It opens read-only: the pencil at the top right makes the fields editable and shows **Save** and **Delete**. A click on the background closes the task, and asks first when there are unsaved changes.
@@ -172,6 +174,8 @@ The pages show task titles with a capital on each word. The stored title doesn't
 ## Metrics
 
 The page opens on the current week, also when that week has no data yet. Weeks start on Monday, in the time zone of the computer that runs the server. "Not recorded" means that nobody logged that kind of data yet, and 0 means that it was logged and nothing happened.
+
+A closed task is one that reached Done (on the day it got there) or was canceled (on its `canceledAt` day). A canceled task counts like any other closed task: its errors, reviews, merges, time and cost stay in every tab. The summary says how many of the closed tasks were canceled ("3 tasks were closed (1 canceled)"), and the cost list marks them "(canceled)".
 
 | Tab | What it shows |
 |---|---|
@@ -200,12 +204,14 @@ The skills in [claude-skills](https://github.com/edwinb24/claude-skills) use the
 | Size | How big the task is: `tiny`, `small`, `medium`, `large`, or empty (not sized yet). The API also accepts `t`/`xs`, `s`/`sm`, `m`/`md`/`med` and `l`/`lg`, and rejects anything else with a 400. |
 | Description | Who, what and why ("As a …, I want … so that …") |
 | Reviewed by | `human`, `robot`, or empty for a task without a size. The API also accepts 🧑 and 🤖, and rejects anything else with a 400. A task gets the value of its size when it's created or sized. A new size changes the value only if it was the old size's default and the request doesn't send `reviewedBy`. |
+| Done by (`doneBy`) | `agent` (the default) or `human`. The API also accepts `robot`, `person`, 🤖 and 🧑, and rejects anything else with a 400. A task saved before this field existed reads as `agent`. |
 | Success criteria | The definition of done, testable by someone else. In small, medium and large tasks (`checklistSizes` in the settings) it's a checklist: one `- [ ] text` line per criterion, and whoever reviews changes it to `- [x] text`. The server turns plain lines into items when the text or the size changes. The task dialog shows the items as checkboxes. |
 | Tests | Tests added or updated for the task, one per line |
 | PR link | The task's pull request. Cards and backlog rows show a link with the PR's number, such as **PR 15 ↗**, when it's set (http/https only). A link that isn't a pull request, such as a commit, shows **PR ↗**. |
 | Blocked by (`blockedBy`) | A list of task IDs that must be done first. The API also accepts a string such as `"id1, id2"`, and drops duplicates. It rejects an unknown ID, the task's own ID, and a loop (a blocker that already depends on this task) with a 400. Deleting a task removes it from every `blockedBy`. A task saved before this field existed reads as `[]`. |
 | Code (`code`) | Set by the server, not by the API: the first capital letter of the repo plus the next number of that letter (`B10`), or the next plain number (`7`) when the task has no repo or several. Numbers only go up and a deleted task's code is never given again; the last number per letter is in `codeCounters` in `board.json`. Two repos with the same first letter share one series. A new repo with a different first letter gives the task the next code of that letter. Tasks saved before codes existed get theirs on the next load, oldest first. |
-| Blocked (`blocked`) | Computed, not stored: `true` while one or more blockers is not `done` or `archived`. |
+| Blocked (`blocked`) | Computed, not stored: `true` while one or more blockers is not `done`, `archived` or `canceled`. A canceled blocker is no longer needed, so it stops blocking. |
+| Canceled at (`canceledAt`) | Set by the server when a task becomes `canceled`, and removed when it leaves that status. The Metrics page uses it as the day the task was closed. |
 
 ## Task links
 
@@ -220,6 +226,7 @@ On this board, "In Progress" is **In Development** and "In Review" is **Reviewin
 | To Do | `todo` | `to_do`, `to-do` |
 | In Development | `development` | `in_progress`, `in-progress`, `in_development` |
 | Reviewing | `review` | `reviewing`, `in_review`, `in-review`, `checking_for_review` |
+| Canceled | `canceled` | `cancelled`, `cancel` |
 
 ## Data
 
@@ -306,8 +313,8 @@ The server refuses requests that another website could send. This covers every r
 | GET | `/board` | | Projects, repos, work types and all tasks (each with its `link` and `blocked`) |
 | GET | `/tasks/<id>` | | One task, with its `link` and `blocked` |
 | GET | `/tasks/<id>/history` | | `{taskId, status[], dependencies[]}`: the task's lines from `status-history.jsonl` and `dependency-history.jsonl`, oldest first |
-| POST | `/tasks` | `{title, project, repo, workTypes[], size, reviewedBy, description, successCriteria, tests, prLink, status, blockedBy[]}` | Create a task (`status` defaults to `backlog`, `size` to empty, `reviewedBy` to the value of the size) |
-| PATCH | `/tasks/<id>` | any task fields | Update a task or move it (`status`: `backlog`, `todo`, `development`, `review`, `done`, `archived`, or an alias from "Status names") |
+| POST | `/tasks` | `{title, project, repo, workTypes[], size, reviewedBy, doneBy, description, successCriteria, tests, prLink, status, blockedBy[]}` | Create a task (`status` defaults to `backlog`, `size` to empty, `reviewedBy` to the value of the size, `doneBy` to `agent`) |
+| PATCH | `/tasks/<id>` | any task fields | Update a task or move it (`status`: `backlog`, `todo`, `development`, `review`, `done`, `archived`, `canceled`, or an alias from "Status names") |
 | DELETE | `/tasks/<id>` | | Delete a task |
 | POST | `/projects/add`, `/repos/add`, `/workTypes/add` | `{name}` | Add a tag value |
 | DELETE | `/projects/<name>` (same for repos, workTypes) | | Remove a tag value |

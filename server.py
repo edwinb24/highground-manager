@@ -32,7 +32,7 @@ HISTORY_NAME = "status-history.jsonl"
 DEPENDENCY_HISTORY_NAME = "dependency-history.jsonl"
 SETTINGS = settings.load()
 
-STATUSES = ("backlog", "todo", "development", "review", "done", "archived")
+STATUSES = ("backlog", "todo", "development", "review", "done", "archived", "canceled")
 # The board says "In Development" and "Reviewing". Accept the other common names too.
 STATUS_ALIASES = {
     "in_progress": "development", "in-progress": "development", "inprogress": "development",
@@ -40,6 +40,7 @@ STATUS_ALIASES = {
     "in_review": "review", "in-review": "review", "inreview": "review",
     "checking_for_review": "review", "checking-for-review": "review", "reviewing": "review",
     "to_do": "todo", "to-do": "todo",
+    "cancelled": "canceled", "cancel": "canceled",
 }
 # A task's size. An empty string means it hasn't been sized yet.
 SIZES = ("tiny", "small", "medium", "large")
@@ -48,14 +49,17 @@ SIZE_ALIASES = {"t": "tiny", "xs": "tiny", "s": "small", "sm": "small", "m": "me
 REVIEWERS = ("human", "robot")
 REVIEWER_ALIASES = {"\U0001F9D1": "human", "\U0001F464": "human", "person": "human", "\U0001F916": "robot", "agent": "robot"}
 DEFAULT_REVIEWER = SETTINGS["reviewerBySize"]
+# Who does the task. The board shows a "human" task with stripes in the color of its repo.
+DOERS = ("agent", "human")
+DOER_ALIASES = {"": "agent", "\U0001F916": "agent", "robot": "agent", "\U0001F9D1": "human", "\U0001F464": "human", "person": "human"}
 # In these sizes the success criteria are a checklist ("- [ ] ..." lines) that the reviewer ticks.
 CHECKLIST_SIZES = SETTINGS["checklistSizes"]
 ARCHIVE_AFTER = dt.timedelta(days=7)
 LIST_KINDS = ("projects", "repos", "workTypes")
-TEXT_FIELDS = ("title", "description", "successCriteria", "tests", "prLink", "project", "repo", "size", "reviewedBy")
+TEXT_FIELDS = ("title", "description", "successCriteria", "tests", "prLink", "project", "repo", "size", "reviewedBy", "doneBy")
 TASK_FIELDS = TEXT_FIELDS + ("workTypes", "status", "order", "blockedBy")
-# A blocker stops blocking once it reaches one of these statuses.
-FINISHED_STATUSES = ("done", "archived")
+# A blocker stops blocking once it reaches one of these statuses. A canceled task is no longer needed.
+FINISHED_STATUSES = ("done", "archived", "canceled")
 
 DEFAULT_BOARD = {
     "projects": [],
@@ -207,7 +211,7 @@ def check_blockers(board: dict, task_id: str | None, blockers: list) -> None:
 
 
 def is_blocked(board: dict, task: dict) -> bool:
-    """True while one or more of the task's blockers is not Done or archived."""
+    """True while one or more of the task's blockers is not Done, archived or canceled."""
     status = {t["id"]: t["status"] for t in board["tasks"]}
     return any(i in status and status[i] not in FINISHED_STATUSES for i in task.get("blockedBy") or [])
 
@@ -253,6 +257,10 @@ def apply_status(task: dict, status: str) -> None:
     task["doneAt"] = now_iso() if status == "done" else None
     if status != "archived":
         task.pop("archivedAt", None)
+    if status == "canceled":
+        task["canceledAt"] = now_iso()
+    else:
+        task.pop("canceledAt", None)
 
 
 def clean_task_input(data: dict) -> dict:
@@ -275,6 +283,12 @@ def clean_task_input(data: dict) -> dict:
         if reviewer and reviewer not in REVIEWERS:
             raise ValueError(f"reviewedBy must be one of {REVIEWERS}, or empty")
         out["reviewedBy"] = reviewer
+    if "doneBy" in out:
+        doer = out["doneBy"].lower()
+        doer = DOER_ALIASES.get(doer, doer)
+        if doer not in DOERS:
+            raise ValueError(f"doneBy must be one of {DOERS}")
+        out["doneBy"] = doer
     if "workTypes" in out:
         out["workTypes"] = sorted({str(w).strip() for w in out["workTypes"] or [] if str(w).strip()})
     if "blockedBy" in out:
@@ -377,7 +391,7 @@ class Handler(SimpleHTTPRequestHandler):
         """The task plus computed values (not stored): a link that opens it on the board, and
         whether a blocker is still open."""
         host = self.headers.get("Host") or f"127.0.0.1:{self.server.server_address[1]}"
-        return {"blockedBy": [], **task, "link": f"http://{host}/#task/{task['id']}", "blocked": is_blocked(board, task)}
+        return {"blockedBy": [], "doneBy": "agent", **task, "link": f"http://{host}/#task/{task['id']}", "blocked": is_blocked(board, task)}
 
     def read_json(self) -> dict:
         length = int(self.headers.get("Content-Length") or 0)
@@ -475,7 +489,7 @@ class Handler(SimpleHTTPRequestHandler):
                     check_blockers(board, None, fields.get("blockedBy", []))
                     task = {
                         "id": uuid.uuid4().hex[:10], "title": "", "description": "", "successCriteria": "",
-                        "tests": "", "prLink": "", "project": "", "repo": "", "workTypes": [], "size": "", "reviewedBy": "", "status": "backlog",
+                        "tests": "", "prLink": "", "project": "", "repo": "", "workTypes": [], "size": "", "reviewedBy": "", "doneBy": "agent", "status": "backlog",
                         "blockedBy": [], "createdAt": now_iso(), "updatedAt": now_iso(), "doneAt": None,
                     }
                     task.update(fields)

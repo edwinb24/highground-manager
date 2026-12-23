@@ -320,7 +320,7 @@ def task_runs(rows, agent_rows, tasks, branches, counted):
             answered = row.get("type") == "assistant" and isinstance(message, dict) and message.get("usage")
             working = previous and previous[1] == owner and not is_prompt(row) and (at - previous[0]).total_seconds() <= ACTIVE_GAP
             for task_id in owner:
-                closed = metrics.parse_ts(worked[task_id].get("doneAt"))
+                closed = metrics.parse_ts(worked[task_id].get("doneAt") or worked[task_id].get("canceledAt"))
                 until = metrics.parse_ts(counted.get(task_id))
                 if (closed and at > closed + AFTER_DONE) or (until and at <= until):
                     continue

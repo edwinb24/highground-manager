@@ -357,7 +357,8 @@ const MetricsPage = (() => {
             }))
             return box
         }
-        const sizes = card('By task size', {wide: true, note: `${report.measured} of ${count(report.closed, 'closed task')} could be measured from the Claude logs.`})
+        const canceledText = report.canceled ? ` ${report.canceled} of the closed tasks ${report.canceled === 1 ? 'was' : 'were'} canceled; their time and cost still count.` : ''
+        const sizes = card('By task size', {wide: true, note: `${report.measured} of ${count(report.closed, 'closed task')} could be measured from the Claude logs.${canceledText}`})
         sizes.append(tableOf(['Size', 'Tasks closed', 'Measured', 'Average time', 'Average cost', 'Average tokens', 'Total cost'], report.sizes.map(size => [
             size.label, String(size.closed), String(size.measured), known(size.minutes) ? minutes(size.minutes) : '–', known(size.cost) ? money(size.cost) : '–',
             known(size.tokens) ? tokens(size.tokens) : '–', known(size.totalCost) ? money(size.totalCost) : '–',
@@ -367,7 +368,7 @@ const MetricsPage = (() => {
         if (report.list.length) {
             const tasks = card('Each measured task, most expensive first', {wide: true})
             tasks.append(tableOf(['Task', 'Size', 'Time', 'Cost', 'Tokens'], report.list.map(task => {
-                const link = node('a', 'metricsLink', `${task.code} ${task.title}`.trim())
+                const link = node('a', 'metricsLink', `${task.code} ${task.title}${task.canceled ? ' (canceled)' : ''}`.trim())
                 link.href = `#task/${encodeURIComponent(task.id)}`
                 return [link, task.size || '–', minutes(task.minutes), money(task.cost), tokens(task.tokens)]
             }), [2, 3, 4]))

@@ -21,6 +21,7 @@
                     <li><a class="sidebarSubLink" href="#backlog" data-view="backlog">Backlog</a></li>
                     <li><a class="sidebarSubLink" href="#dashboard" data-view="dashboard">Dashboard</a></li>
                     <li><a class="sidebarSubLink" href="#archive" data-view="archive">Done Archive</a></li>
+                    <li><a class="sidebarSubLink" href="#canceled" data-view="canceled">Canceled</a></li>
                 </ul>
             </li>
             <li><a class="sidebarLink" id="sidebar-metrics" href="#metrics" data-view="metrics">Metrics</a></li>
@@ -36,14 +37,15 @@
             <a href="#backlog" data-view="backlog">Backlog</a>
             <a href="#dashboard" data-view="dashboard">Dashboard</a>
             <a href="#archive" data-view="archive">Done Archive</a>
+            <a href="#canceled" data-view="canceled">Canceled</a>
         </nav>
         <button class="button primary" id="new-task">+ New task</button>
     </header>
 
     <main>
         <section class="page-head">
-            <p class="eyebrow" id="view-eyebrow">Planning</p>
-            <h1 id="view-title">Backlog</h1>
+            <p class="eyebrow" id="view-eyebrow">Sprint</p>
+            <h1 id="view-title">Dashboard</h1>
         </section>
 
         <section class="filters" aria-label="Filters">
@@ -65,6 +67,7 @@
         <section id="view-backlog" class="view"></section>
         <section id="view-dashboard" class="view board"></section>
         <section id="view-archive" class="view"></section>
+        <section id="view-canceled" class="view"></section>
         <section id="view-metrics" class="view" hidden></section>
     </main>
 
@@ -119,6 +122,14 @@
                     </fieldset>
 
                     <fieldset>
+                        <legend>Done By</legend>
+                        <div class="size-picker">
+                            <label><input type="radio" name="doneBy" value="agent" checked> Agent</label>
+                            <label><input type="radio" name="doneBy" value="human"> Human</label>
+                        </div>
+                    </fieldset>
+
+                    <fieldset>
                         <legend>Reviewed By</legend>
                         <div class="size-picker">
                             <label title="Human"><input type="radio" name="reviewedBy" value="human" aria-label="Human"> 🧑</label>
@@ -157,6 +168,7 @@
                                 <option value="review">Reviewing (In Review)</option>
                                 <option value="done">Done</option>
                                 <option value="archived">Done Archive</option>
+                                <option value="canceled">Canceled</option>
                             </select>
                         </label>
                         <div>

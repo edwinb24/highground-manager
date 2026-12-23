@@ -135,6 +135,35 @@ class ReviewerAndChecklistTests(ServerCase):
         self.assertEqual(self.patch(task, title="B", successCriteria="- Old text")[1]["successCriteria"], "- Old text")
 
 
+class DoneByTests(ServerCase):
+    def create(self, **fields):
+        return self.call("POST", "/api/tasks", {"title": "T", **fields})
+
+    def test_an_agent_does_a_new_task(self):
+        self.assertEqual(self.create()[1]["doneBy"], "agent")
+
+    def test_values(self):
+        task = self.create(doneBy="human")[1]
+        self.assertEqual(task["doneBy"], "human")
+        path = f"/api/tasks/{task['id']}"
+        for sent, saved in (("agent", "agent"), ("\U0001F9D1", "human"), ("robot", "agent"), ("Person", "human"), ("", "agent")):
+            self.assertEqual(self.call("PATCH", path, {"doneBy": sent})[1]["doneBy"], saved, sent)
+        self.assertEqual(self.call("PATCH", path, {"doneBy": "cat"})[0], 400)
+        self.assertEqual(self.create(doneBy="cat")[0], 400)
+
+    def test_another_change_keeps_it(self):
+        task = self.create(doneBy="human")[1]
+        self.assertEqual(self.call("PATCH", f"/api/tasks/{task['id']}", {"size": "tiny", "status": "done"})[1]["doneBy"], "human")
+
+    def test_old_task_without_the_field_reads_as_agent(self):
+        task = self.create()[1]
+        board = json.loads(server.DATA_FILE.read_text(encoding="utf-8"))
+        del board["tasks"][0]["doneBy"]
+        server.DATA_FILE.write_text(json.dumps(board), encoding="utf-8")
+        self.assertEqual(self.call("GET", f"/api/tasks/{task['id']}")[1]["doneBy"], "agent")
+        self.assertEqual(self.call("GET", "/api/board")[1]["tasks"][0]["doneBy"], "agent")
+
+
 class StatusHistoryTests(ServerCase):
     def test_create_records_null_from(self):
         _, task = self.call("POST", "/api/tasks", {"title": "A"})
@@ -154,6 +183,23 @@ class StatusHistoryTests(ServerCase):
         self.call("PATCH", f"/api/tasks/{task['id']}", {"title": "B"})  # no status
         rows = self.history()
         self.assertEqual([(r["from"], r["to"]) for r in rows], [(None, "backlog"), ("backlog", "development")])
+
+    def test_canceled_sets_and_clears_canceled_at(self):
+        _, task = self.call("POST", "/api/tasks", {"title": "A", "status": "done"})
+        _, got = self.call("PATCH", f"/api/tasks/{task['id']}", {"status": "canceled"})
+        self.assertEqual((got["status"], got["doneAt"]), ("canceled", None))
+        self.assertTrue(got["canceledAt"])
+        self.assertEqual((self.history()[-1]["from"], self.history()[-1]["to"]), ("done", "canceled"))
+        _, got = self.call("PATCH", f"/api/tasks/{task['id']}", {"status": "backlog"})
+        self.assertNotIn("canceledAt", got)
+
+    def test_a_canceled_task_is_not_archived(self):
+        _, task = self.call("POST", "/api/tasks", {"title": "A", "status": "canceled"})
+        board = json.loads((self.data / "board.json").read_text(encoding="utf-8"))
+        board["tasks"][0]["canceledAt"] = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30)).isoformat()
+        (self.data / "board.json").write_text(json.dumps(board), encoding="utf-8")
+        _, got = self.call("GET", "/api/board")
+        self.assertEqual(got["tasks"][0]["status"], "canceled")
 
     def test_auto_archive_records_history(self):
         _, task = self.call("POST", "/api/tasks", {"title": "A", "status": "done"})
@@ -222,6 +268,12 @@ class BlockedByTests(ServerCase):
         self.assertFalse(self.call("GET", f"/api/tasks/{c['id']}")[1]["blocked"])
         _, board = self.call("GET", "/api/board")
         self.assertFalse(next(t for t in board["tasks"] if t["id"] == c["id"])["blocked"])
+
+    def test_a_canceled_blocker_no_longer_blocks(self):
+        a = self.create()
+        c = self.create(blockedBy=[a["id"]])
+        self.patch(a, status="cancelled")  # the British spelling is accepted
+        self.assertFalse(self.call("GET", f"/api/tasks/{c['id']}")[1]["blocked"])
 
     def test_a_string_of_ids_is_accepted(self):
         a, b = self.create(), self.create()
