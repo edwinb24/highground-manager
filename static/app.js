@@ -12,6 +12,8 @@ const VIEWS = {
     archive: {eyebrow: 'History', title: 'Done Archive'},
     metrics: {eyebrow: 'Insights', title: 'Metrics'},
 }
+// The view that opens when the address names none.
+const DEFAULT_VIEW = 'dashboard'
 const SIZES = {tiny: 'Tiny', small: 'Small', medium: 'Medium', large: 'Large'}
 const REVIEWERS = {human: {emoji: '🧑', name: 'Human'}, robot: {emoji: '🤖', name: 'Robot'}}
 const STATUS_NAMES = {backlog: 'Backlog', todo: 'To Do', development: 'In Development', review: 'Reviewing', done: 'Done', archived: 'Done Archive'}
@@ -19,7 +21,7 @@ const FINISHED_STATUSES = ['done', 'archived']
 const ARCHIVE_DAYS = 7
 const DAY_MS = 24 * 60 * 60 * 1000
 
-const state = {board: {projects: [], repos: [], workTypes: [], tasks: [], settings: {repoColors: {}, reviewerBySize: {}}}, view: 'backlog', lastBoardView: 'backlog', editing: null, editable: false}
+const state = {board: {projects: [], repos: [], workTypes: [], tasks: [], settings: {repoColors: {}, reviewerBySize: {}}}, view: DEFAULT_VIEW, lastBoardView: DEFAULT_VIEW, editing: null, editable: false}
 const EMPTY_FILTERS = {text: '', project: '', repo: '', type: '', size: ''}
 const filters = {...EMPTY_FILTERS}
 
@@ -418,7 +420,7 @@ function renderFilters() {
 
 // ---------- Render ----------
 function render() {
-    const view = VIEWS[state.view] ? state.view : 'backlog'
+    const view = VIEWS[state.view] ? state.view : DEFAULT_VIEW
     $('#view-eyebrow').textContent = VIEWS[view].eyebrow
     $('#view-title').textContent = VIEWS[view].title
     document.querySelectorAll('.views a').forEach(link => link.classList.toggle('active', link.dataset.view === view))
@@ -866,7 +868,7 @@ function syncView() {
         openLinkedTask()
         return
     }
-    state.view = hash || 'backlog'
+    state.view = hash || DEFAULT_VIEW
     render()
 }
 
