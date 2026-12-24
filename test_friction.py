@@ -73,6 +73,11 @@ class FrictionTests(unittest.TestCase):
         self.assertNotIn("abc123", text)
         self.assertIn('"line": 4', text)
 
+    def test_half_an_emoji_can_be_saved(self):
+        self.write([call(1, command="echo \ud83d"), answer(2, "bad \ud83d", error=True)])
+        self.assertEqual(friction.update(self.logs, self.data, 1_000_100, collect.redact), 1)
+        self.assertEqual(friction.load(self.data)["s1"]["failed"][0]["error"], "bad \ud83d")
+
     def test_update_reads_only_changed_sessions_and_forgets_old_ones(self):
         self.write([call(1, command="x"), answer(2, "no", error=True)])
         update = lambda now: friction.update(self.logs, self.data, now, collect.redact)  # noqa: E731

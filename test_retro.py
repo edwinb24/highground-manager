@@ -144,6 +144,11 @@ class RetroTests(unittest.TestCase):
             self.assertEqual(retro.main(), 0)
         self.assertEqual(self.events("retro_run")[0]["cost"], 8.4)
 
+    def test_a_failed_friction_update_does_not_stop_the_run(self):
+        with mock.patch.object(retro.friction, "update", side_effect=ValueError("bad log")):
+            self.assertEqual(retro.main(), 0)
+        self.assertIn("Friction was not updated: ValueError: bad log", (self.data / "retro.log").read_text(encoding="utf-8"))
+
     def test_threads_keep_every_log_line(self):
         with retro.ThreadPoolExecutor(3) as pool:
             list(pool.map(retro.log, [f"line {n}" for n in range(90)]))

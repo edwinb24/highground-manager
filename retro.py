@@ -163,7 +163,7 @@ def source_of(name, start, folder):
         if not sessions:
             return None
         path = Path(folder) / "friction.json"
-        path.write_text(json.dumps(sessions, ensure_ascii=False, indent=1), encoding="utf-8")
+        path.write_text(json.dumps(sessions, indent=1), encoding="utf-8")
         return (f"Review the {len(sessions)} sessions in `{path}`: the ones with the most interruptions, failed or denied tool calls and expensive steps. "
                 "Each has its log file, and each item has the line in that log. Leave out what the user corrected in conversation: another list covers it.",
                 "Leave out what is older.")
@@ -325,7 +325,7 @@ def main(force=False, dry=False):
     if dry:
         return weekly(force, dry)
     if not take_lock():
-        log("Nothing to do: another run works now.")
+        log(f"Nothing to do: another run works now, or it was cut off. If none works, delete {DATA / LOCK_NAME}.")
         return 1
     try:
         return weekly(force, dry)
@@ -354,8 +354,8 @@ def weekly(force, dry):
     log(f"Run for {run['since']} to {run['until']}, try {run['tries']}.")
     try:
         friction.update(collect.LOGS, DATA, now.timestamp(), collect.redact)
-    except OSError as error:  # the hourly collector saved most of it already
-        log(f"Friction was not updated: {error}")
+    except Exception as error:  # noqa: BLE001 - the hourly collector saved most of it already
+        log(f"Friction was not updated: {type(error).__name__}: {collect.redact(str(error))[:200]}")
     try:
         lists, top = do_steps(run, state)
         events = [metrics.validate_event(event) for event in events_of(run, lists, top)]
