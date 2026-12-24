@@ -1,7 +1,7 @@
 """Hourly collector for the Metrics page. Task Scheduler runs it; see README.md.
 
 Code finds the new agent logs, splits each session between its tasks, adds up time and cost,
-and checks every value. Claude Haiku (no tools) only turns a review's text into fields.
+notes where Claude lost time (friction.py), and checks every value. Claude Haiku (no tools) only turns a review's text into fields.
 Nothing new means no Haiku call.
 """
 import argparse
@@ -15,6 +15,7 @@ import sys
 import time
 from pathlib import Path
 
+import friction
 import metrics
 
 HERE = Path(__file__).resolve().parent
@@ -415,6 +416,11 @@ def collect(dry=False, limit=MAX_CALLS):
         state["sessions"][path.stem] = changed
     if not dry:
         save_state(state)
+        try:
+            friction.update(LOGS, DATA, now, redact)
+        except Exception as error:  # noqa: BLE001 - reviews and costs are saved already
+            failed += 1
+            log(f"Friction: {type(error).__name__}: {redact(str(error))[:200]}")
     log(f"{'Dry run' if dry else 'Run'}: {calls} Haiku calls, {failed} failed.")
     return 1 if failed else 0
 

@@ -185,7 +185,7 @@ A closed task is one that reached Done (on the day it got there) or was canceled
 | Auto-merge | How many pull requests that were marked for auto-merge merged without you, the ones that were stopped and why, and the percentages per repo |
 | Reviews | The tasks for which you requested a change, each of those pull requests with the reason and the type of mistake, and the review loops until a pull request passed |
 | Time and cost | The time that agents worked and the estimated cost, by task size and for each task |
-| Retro | The improvements that a retrospective suggested |
+| Retro | Ranked suggestions to improve your agent's setup, in four tabs: **Top 10**, **Conversations**, **What went wrong** and **Retro** (see [Weekly suggestions](#weekly-suggestions-claude-opus)). Mark each one as accepted, rejected or done |
 
 - **An error** is a `blocker` or `must-fix` review finding, a failed test, a failed pull request check, a change that you requested, or a bug found after the merge. Suggestions and minor findings don't count.
 - **The list of errors** counts errors with the same `pattern` as one error that occurred several times. Errors that occurred equally often are in order of importance: live in production, found by you after the merge, found by you in the review, blocker, failed test or check, must-fix.
@@ -254,6 +254,8 @@ The Metrics page also uses these files in `data/`. All are plain text, one JSON 
 | `dependency-history.jsonl` | `server.py` | One line for every change to a task's blockers: `{at, taskId, added, removed, blockedBy, reason}`. `blockedBy` is the full list after the change. `reason` is `create`, `edit` or `blocker deleted`. A save that sends the same list writes nothing. If this write fails, the board save still succeeds. |
 | `events.jsonl` | `POST /api/events` | Review, gate, change, run, escape, retro and fix events (see "Event fields"). |
 | `issues-archive.jsonl` | `metrics.py` | A copy of the new lines from the weekly review's `issues.jsonl` and `batch.jsonl`, without duplicates. The folder is `reviewsDir` in the settings, or the environment variable `HIGHGROUND_REVIEWS_DIR`. Without one, nothing is copied. |
+| `friction.json` | `collect.py` | Interruptions, failed and denied tool calls and expensive steps per session, for 60 days (one JSON object). |
+| `retro-state.json`, `retro.log`, `retro.lock` | `retro.py` | The finished steps of this week's run, the last 1,000 log lines, and a mark that a run works now. |
 | `metrics-cache.json` | `metrics.py` | GitHub data, cached for 5 minutes. |
 
 ## Settings
@@ -302,12 +304,36 @@ Optional, and off until you set it up: schedule `python collect.py` every hour, 
   - Tokens leave out cache reads, and the cost includes them. A model without a price in `PRICES` gives no event and a line in the log.
 - **Haiku** (`claude-haiku-4-5`, no tools) gets `haiku-instructions.md` plus the task and final message of an agent that gave a verdict, with secrets removed by pattern. It returns the fields of the review. No new review means no Haiku call. A run makes 10 calls at most, and a failed log is tried 3 times.
 - Events that the workflow logs itself win: the collector skips a PR that already has one. Its findings go straight into `issues-archive.jsonl` (`"collector": true`), so they never start the weekly review.
+- **Friction** (`friction.py`, code only) notes where an agent lost time in each session: when you interrupted it and what you wrote next, tool calls that failed or were denied, tool results of 25,000 characters or more, and files that it read 4 times or more. Secrets are removed by pattern. The weekly suggestions use it.
 - `data/collector-state.json` holds what is done, and `data/collector.log` the last 1,000 lines.
 
 Show what a run would log, without writing events (it can call Haiku):
 
 ```bash
 python collect.py --dry-run
+```
+
+## Weekly suggestions (Claude Opus)
+
+Optional, and off until you set it up: schedule `python retro.py` every day. It works on the first day of the week that the computer is on, and does nothing on the other days. It needs the skills `conversation-retro`, `went-wrong-retro` and `retro` in `~/.claude/skills`, and reads them at each run, so a change to a skill also changes the list.
+
+A run has seven agents. They can only read files, and `retro.py` saves the result:
+
+| Step | Agents | What they do |
+|---|---|---|
+| Write | One for each list | **Conversations** and **What went wrong** read what the skill's `extract.py` finds. **Retro** reads the 5 sessions with the most friction. Each returns 10 suggestions at most |
+| Rank | A new one for each list | Leaves out the weak suggestions and ranks the others. It has no tools and reads only the list |
+| Top 10 | One | Picks the 10 most useful of the three lists |
+
+- **Period:** from the end of the last finished run, or 7 days the first time, and 28 days at most. "What went wrong" also reads the older reports, to see what repeats.
+- **Your decisions:** each writer gets the suggestions of the last 90 days with your decision, so a rejected one doesn't come back.
+- **A failure** saves no suggestions. The next day repeats only the steps that failed, 3 tries a week at most. `data/retro.log` says why, and also why a suggestion was left out.
+- **Cost:** the page shows the estimate at API prices, with the failed steps but without a step that ran out of time. A writer stops at 5 US dollars and a ranking agent at 1.
+
+Run it now, also when this week's run is done:
+
+```bash
+python retro.py --force
 ```
 
 ## API (for scripts and Claude)
@@ -344,7 +370,9 @@ Every event has `kind`. The server adds `at` (UTC time) if you leave it out. Unk
 | `change` | `repo`, `pr`, `reason`, `category` (`bug`, `missed_requirement`, `design`, `repo_rule`, `security`, `performance`, `missing_test`, `documentation` or `out_of_scope`) | `taskId`, `size`, `file`, `pattern`, `why` |
 | `run` | `repo`, `tokens` (whole number), and `taskId` or `pr` | `size`, `model`, `pattern` (`single`, `builder_verifier`, `parallel`, `best_of_n`, `council`, `specialist_reviewers`, `combined`), `agents` (whole number), `minutes` (number), `cost` (US dollars) |
 | `escape` | `repo`, `causedByPr` | `taskId`, `stage` (`user` or `after_deploy`), `issue`, `category` (as in `change`), `file`, `pattern`, `why` |
-| `retro` | `suggestion` | `why`, `level` (as in `fix`), `repo` |
+| `retro` | `suggestion` | `why`, `evidence`, `fix`, `level` (as in `fix`), `repo`, `list` (`conversation`, `went_wrong` or `retro`; without one it shows under Retro), `rank` and `top` (the place in its list and in the top 10, 1 or more), `id` (the server makes one) |
+| `retro_status` | `id` (of a suggestion), `status` (`open`, `accepted`, `rejected` or `done`) | The last one counts |
+| `retro_run` | `since` (the start of the period) | `cost` (US dollars). `retro.py` logs one for each finished run |
 | `fix` | `pattern`, `level` (`architecture`, `types_lint`, `test` or `rule`) | Stored, but not on the Metrics page |
 
 Example: log a review.
@@ -387,6 +415,10 @@ metrics.py                Calculates the metrics per week, logs events, copies r
 merges.py                 Asks GitHub whether a task's change is merged
 collect.py                Hourly collector
 haiku-instructions.md     Haiku's instructions
+friction.py               Finds where an agent lost time in a session (for collect.py and retro.py)
+retro.py                  Weekly suggestions for the Retro tab
+test_friction.py          Tests for friction.py (python -m unittest test_friction)
+test_retro.py             Tests for retro.py (python -m unittest test_retro)
 test_collect.py           Tests for collect.py (python -m unittest test_collect)
 test_server.py            Tests for server.py (python -m unittest test_server)
 test_metrics.py           Tests for metrics.py (python -m unittest test_metrics)

@@ -12,9 +12,16 @@ const MetricsPage = (() => {
         performance: 'Performance', missing_test: 'Missing test', documentation: 'Documentation', out_of_scope: 'Out of scope',
     }
     const LEVELS = {architecture: 'Architecture', types_lint: 'Types or lint', test: 'Test', rule: 'Rule'}
+    const DECISIONS = {open: 'Not decided', accepted: 'Accepted', rejected: 'Rejected', done: 'Done'}
+    const RETRO_TABS = [
+        ['top', 'Top 10', 'The most useful suggestions of the other three lists.'],
+        ['conversation', 'Conversations', 'From what you asked for, corrected and repeated in your conversations.'],
+        ['went_wrong', 'What went wrong', 'From the problems that keep coming back in the "What went wrong" section of the task reports.'],
+        ['retro', 'Retro', 'From the sessions with the most interruptions, failed or denied steps and expensive steps, and from each /retro that you run yourself.'],
+    ]
     const SIZE_TONES = {Tiny: 'tiny', Small: 'small', Medium: 'medium', Large: 'large', Canceled: 'canceled'}
     const page = {container: null, open: false, timer: null, request: 0, controller: null, loading: false,
-        payload: null, loadedAt: 0, failure: null, built: false, tab: 'summary', period: null}
+        payload: null, loadedAt: 0, failure: null, unsaved: '', built: false, tab: 'summary', retro: 'top', period: null}
     const parts = {}
     const {node} = MetricsChart
 
@@ -378,13 +385,103 @@ const MetricsPage = (() => {
         return cards
     }
 
+    // One Opus agent writes each list and another one ranks it (retro.py). The Top 10 takes its suggestions from the three lists.
     function retroTab(report) {
-        const box = card('Suggestions from /retro', {wide: true})
-        box.append(report.list.length
-            ? tableOf(['Suggestion', 'Why', 'Fix level', 'Repo'], report.list.map(item => [
-                item.suggestion, item.why || '–', item.level ? node('span', 'metricsTag', LEVELS[item.level] || item.level) : '–', item.repo || '–']))
-            : empty(`/retro saved no suggestions in ${periodName()}. It saves them each time you run it.`))
-        return [box]
+        const [, label, note] = RETRO_TABS.find(([name]) => name === page.retro)
+        const bar = tabBar(RETRO_TABS, {label: 'Retro', id: 'retro', panel: 'retro-panel', isSmall: true, pick: pickRetro})
+        markTabs(bar.tabs, page.retro)
+        const box = card(label, {wide: true, note})
+        box.id = 'retro-panel'
+        box.setAttribute('role', 'tabpanel')
+        box.setAttribute('aria-labelledby', `retro-tab-${page.retro}`)
+        const {run} = report
+        if (run) {
+            const cost = run.cost ? ` Estimated cost: ${money(run.cost)}.` : ''
+            box.append(node('p', 'metricsCardNote', `The last weekly run was on ${formatTime(run.at)}, for everything since ${formatTime(run.since)}.${cost}`))
+        }
+        const found = report.lists[page.retro]
+        if (!found.length) {
+            box.append(empty(run ? 'The weekly run found nothing for this list.' : `There are no suggestions in ${periodName()}. The weekly run saves them, on Monday or the first day after it that this computer is on.`))
+        }
+        const groups = [...new Set(found.map(item => item.group))]
+        for (const group of groups) {
+            const name = group.includes('T') ? `Weekly run of ${formatTime(group)}` : `Saved by /retro on ${dayOf(group)}`
+            if (groups.length > 1) box.append(node('h4', 'metricsRetroGroup', name))
+            const list = node('ol', 'metricsRetroList')
+            list.append(...found.filter(item => item.group === group).map(retroItem))
+            box.append(list)
+        }
+        bar.element.classList.add('metricsCardWide')
+        return [bar.element, box]
+    }
+
+    function retroItem(item) {
+        const line = node('li', `metricsRetroItem${['rejected', 'done'].includes(item.status) ? ' metricsRetroItemClosed' : ''}`)
+        const text = node('div', 'metricsRetroText')
+        text.append(node('p', 'metricsRetroTitle', item.suggestion))
+        if (item.why) text.append(node('p', 'metricsRetroWhy', item.why))
+        const tags = node('p', 'metricsRetroTags')
+        if (page.retro === 'top') tags.append(node('span', 'metricsTag', `From ${RETRO_TABS.find(([name]) => name === item.list)[1]}`))
+        else if (item.top) tags.append(node('span', 'metricsTag', `Top 10: number ${item.top}`))
+        if (item.level) tags.append(node('span', 'metricsTag', LEVELS[item.level] || item.level))
+        if (item.repo) tags.append(node('span', 'metricsTag', item.repo))
+        if (tags.childElementCount) text.append(tags)
+        if (item.fix || item.evidence) {
+            const more = node('details', 'metricsRetroMore')
+            more.append(node('summary', 'metricsRetroMoreSummary', 'Fix and evidence'))
+            for (const [name, value] of [['Fix', item.fix], ['Evidence', item.evidence]]) {
+                if (value) more.append(node('p', 'metricsRetroMoreName', name), node('p', 'metricsRetroMoreText', value))
+            }
+            text.append(more)
+        }
+        const place = page.retro === 'top' ? item.top : item.rank
+        line.append(node('span', 'metricsRetroPlace', place ? String(place) : '–'), text)
+        if (item.id) line.append(decisionSelect(item))
+        return line
+    }
+
+    function decisionSelect(item) {
+        const select = node('select', 'metricsRetroStatus')
+        select.setAttribute('aria-label', `Your decision on: ${item.suggestion}`)
+        select.append(...Object.entries(DECISIONS).map(([value, label]) => {
+            const option = node('option', '', label)
+            option.value = value
+            return option
+        }))
+        select.value = item.status
+        let isSaving = false
+        // The arrow keys change the value step by step. One save runs at a time, and the last value wins.
+        select.addEventListener('change', async () => {
+            if (isSaving) return
+            isSaving = true
+            while (select.value !== item.status) await saveDecision(item, select)
+            isSaving = false
+        })
+        return select
+    }
+
+    async function saveDecision(item, select) {
+        const status = select.value
+        try {
+            const response = await fetch('/api/events', {
+                method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({kind: 'retro_status', id: item.id, status}),
+            })
+            const data = await response.json().catch(() => ({}))
+            if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`)
+            item.status = status
+            // The same suggestion is in the Top 10, in its own list and in "All weeks".
+            for (const report of Object.values(page.payload.reports)) {
+                for (const other of Object.values(report.retro.lists || {}).flat()) {
+                    if (other.id === item.id) other.status = status
+                }
+            }
+            page.unsaved = ''
+            select.closest('.metricsRetroItem').classList.toggle('metricsRetroItemClosed', ['rejected', 'done'].includes(status))
+        } catch (error) {
+            select.value = item.status
+            page.unsaved = `Your decision was not saved: ${error.message}.`
+        }
+        renderHeader()
     }
 
     const TABS = [
@@ -408,6 +505,48 @@ const MetricsPage = (() => {
         if (focus) parts.tabs.get(name).focus()
     }
 
+    function pickRetro(name, focus = false) {
+        page.retro = name
+        renderBody()
+        // The tabs are drawn again with the body, so the focus must go back to the picked one.
+        document.getElementById(`retro-tab-${name}`).focus({preventScroll: !focus})
+    }
+
+    // A row of tabs. `tabs` start with [name, label], and `pick(name, focus)` opens one.
+    function tabBar(tabs, {label, id, panel, pick, isSmall = false}) {
+        const bar = node('div', 'metricsTabs')
+        bar.setAttribute('role', 'tablist')
+        bar.setAttribute('aria-label', label)
+        const nodes = new Map(tabs.map(([name, text]) => {
+            const tab = node('button', `metricsTab${isSmall ? ' metricsTabSmall' : ''}`, text)
+            tab.type = 'button'
+            tab.id = `${id}-tab-${name}`
+            tab.setAttribute('role', 'tab')
+            tab.setAttribute('aria-controls', panel)
+            tab.addEventListener('click', () => pick(name))
+            bar.append(tab)
+            return [name, tab]
+        }))
+        bar.addEventListener('keydown', event => {
+            const names = [...nodes.keys()]
+            const index = names.findIndex(name => nodes.get(name).getAttribute('aria-selected') === 'true')
+            const target = {ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: names.length - 1}[event.key]
+            if (target === undefined) return
+            event.preventDefault()
+            pick(names[(target + names.length) % names.length], true)
+        })
+        return {element: bar, tabs: nodes}
+    }
+
+    function markTabs(tabs, picked) {
+        for (const [name, tab] of tabs) {
+            const active = name === picked
+            tab.classList.toggle('metricsTabActive', active)
+            tab.setAttribute('aria-selected', String(active))
+            tab.tabIndex = active ? 0 : -1
+        }
+    }
+
     function stepNode(label, text, step) {
         const button = node('button', 'button ghost small metricsStep', text)
         button.type = 'button'
@@ -420,27 +559,8 @@ const MetricsPage = (() => {
     }
 
     function build() {
-        const bar = node('div', 'metricsTabs')
-        bar.setAttribute('role', 'tablist')
-        bar.setAttribute('aria-label', 'Metrics')
-        parts.tabs = new Map(TABS.map(([name, label]) => {
-            const tab = node('button', 'metricsTab', label)
-            tab.type = 'button'
-            tab.id = `metrics-tab-${name}`
-            tab.setAttribute('role', 'tab')
-            tab.setAttribute('aria-controls', 'metrics-panel')
-            tab.addEventListener('click', () => pickTab(name))
-            bar.append(tab)
-            return [name, tab]
-        }))
-        bar.addEventListener('keydown', event => {
-            const names = TABS.map(([name]) => name)
-            const index = names.indexOf(page.tab)
-            const target = {ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: names.length - 1}[event.key]
-            if (target === undefined) return
-            event.preventDefault()
-            pickTab(names[(target + names.length) % names.length], true)
-        })
+        const bar = tabBar(TABS, {label: 'Metrics', id: 'metrics', panel: 'metrics-panel', pick: pickTab})
+        parts.tabs = bar.tabs
         parts.week = node('select', 'metricsWeek')
         parts.week.setAttribute('aria-label', 'Week')
         parts.week.addEventListener('change', () => pickPeriod(parts.week.value))
@@ -459,19 +579,14 @@ const MetricsPage = (() => {
         parts.body.id = 'metrics-panel'
         parts.body.setAttribute('role', 'tabpanel')
         parts.root = node('div', 'metricsPage')
-        parts.root.append(bar, header, parts.notice, parts.body)
+        parts.root.append(bar.element, header, parts.notice, parts.body)
         page.container.replaceChildren(parts.root)
         page.built = true
     }
 
     function renderControls() {
         const {payload} = page
-        for (const [name, tab] of parts.tabs) {
-            const active = name === page.tab
-            tab.classList.toggle('metricsTabActive', active)
-            tab.setAttribute('aria-selected', String(active))
-            tab.tabIndex = active ? 0 : -1
-        }
+        markTabs(parts.tabs, page.tab)
         parts.body.setAttribute('aria-labelledby', `metrics-tab-${page.tab}`)
         const weeks = payload ? payload.weeks : []
         const options = [...weeks].reverse().map(week => [week, weekName(week)])
@@ -500,6 +615,7 @@ const MetricsPage = (() => {
         parts.refresh.disabled = page.loading
         const notes = []
         if (page.failure) notes.push(`Could not refresh the metrics: ${page.failure}.${payload ? ' Showing the last data.' : ''}`)
+        if (page.unsaved) notes.push(page.unsaved)
         if (payload && payload.stale) notes.push(`The GitHub data is out of date.${payload.error ? ` ${payload.error}` : ''}`)
         else if (payload && payload.error) notes.push(payload.error)
         parts.notice.textContent = notes.join(' ')
@@ -532,12 +648,16 @@ const MetricsPage = (() => {
             if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`)
             if (!data.reports) throw new Error('the server runs an older version, so restart Highground')
             if (request !== page.request || !page.open) return
+            // Drawing the same data again would close the open details and take the focus away.
+            const shown = ({weeks, trend, recordedFrom, reports}) => JSON.stringify([weeks, trend, recordedFrom, reports])
+            const isSame = Boolean(page.payload) && shown(page.payload) === shown(data)
+            if (isSame) data.reports = page.payload.reports
             page.payload = data
             page.failure = null
             page.loadedAt = Date.now()
             if (!data.reports[page.period]) page.period = data.defaultWeek
             renderControls()
-            renderBody()
+            if (!isSame) renderBody()
         } catch (error) {
             if (request !== page.request || !page.open || error.name === 'AbortError') return
             page.failure = error.message || 'Unknown error'
