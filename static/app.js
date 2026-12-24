@@ -702,7 +702,7 @@ function setEditable(editable) {
 function openDialog(task = null) {
     state.editing = task
     form.reset()
-    $('#delete-task').hidden = !task
+    $('#cancel-task-edit').hidden = !task || task.status === 'canceled'
     const defaults = {
         status: state.view === 'dashboard' ? 'todo' : 'backlog',
         project: filters.project,
@@ -847,26 +847,15 @@ form.addEventListener('submit', async event => {
     }
 })
 
-$('#delete-task').addEventListener('click', async () => {
-    const task = state.editing
-    if (!task || !confirm(`Delete "${task.title}"? This cannot be undone.`)) return
-    try {
-        await api('DELETE', `tasks/${encodeURIComponent(task.id)}`)
-        dialog.close()
-        toast('Task deleted')
-        await loadBoard()
-    } catch (error) {
-        toast(error.message)
-    }
-})
-
 // Its own dialog, because the "Cancel" button of confirm() would mean "keep the task" here.
 const cancelDialog = $('#cancel-dialog')
-$('#cancel-task').addEventListener('click', () => {
-    $('#cancel-dialog-text').textContent = `"${codedTitle(state.editing)}" moves to Done and is marked as canceled. The metrics count it as canceled, not under its size.`
+function askToCancel() {
+    const unsaved = state.editable && formSnapshot() !== openedForm
+    $('#cancel-dialog-text').textContent = `"${codedTitle(state.editing)}" moves to Done and is marked as canceled. The metrics count it as canceled, not under its size.${unsaved ? ' Your unsaved changes are lost.' : ''}`
     cancelDialog.returnValue = ''
     cancelDialog.showModal()
-})
+}
+for (const id of ['#cancel-task', '#cancel-task-edit']) $(id).addEventListener('click', askToCancel)
 cancelDialog.addEventListener('close', async () => {
     if (cancelDialog.returnValue !== 'cancel') return
     try {
