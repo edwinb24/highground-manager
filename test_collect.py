@@ -131,6 +131,8 @@ class CollectTests(unittest.TestCase):
         self.assertAlmostEqual(collect.price_of(usage, MODEL), 0.04 + 0.2 + 0.002 + 0.05 + 0.08)
         self.assertAlmostEqual(collect.price_of({**usage, "speed": "fast"}, MODEL), 2 * 0.372)
         self.assertAlmostEqual(collect.price_of({"output_tokens": 1_000_000}, "claude-haiku-4-5-20251001"), 5)
+        self.assertAlmostEqual(collect.price_of(usage, "claude-opus-5-6"), 0.372)
+        self.assertAlmostEqual(collect.price_of(usage, "claude-sonnet-5-6"), 0.186)
         self.assertIsNone(collect.price_of(usage, "claude-unknown-9"))
 
     def test_a_model_without_a_price_gives_no_cost(self):
