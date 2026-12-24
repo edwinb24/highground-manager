@@ -31,9 +31,10 @@ ACTIVE_GAP = 5 * 60
 AFTER_DONE = dt.timedelta(minutes=10)
 TOKEN_KINDS = ("input_tokens", "cache_creation_input_tokens", "output_tokens")  # cache reads are left out
 # US dollars per million tokens at API prices: input, output, cache read. A 5-minute cache write costs 1.25 times
-# the input and a 1-hour write 2 times. Checked on 2026-12-20: https://platform.claude.com/docs/en/about-claude/pricing
+# the input and a 1-hour write 2 times. Checked on 2026-12-24: https://platform.claude.com/docs/en/about-claude/pricing
 PRICES = {
     "claude-fable-5-2": (8, 40, 0.20), "claude-fable-5-1": (10, 50, 0.25), "claude-fable-5": (10, 50, 1),
+    "claude-opus-5-6": (4, 20, 0.20), "claude-sonnet-5-6": (2, 10, 0.10),
     "claude-opus-5-5": (4, 20, 0.20), "claude-opus-5": (5, 25, 0.50), "claude-opus-4-8": (5, 25, 0.50),
     "claude-sonnet-5-5": (2, 10, 0.10), "claude-sonnet-5": (2, 10, 0.20), "claude-sonnet-4-6": (3, 15, 0.30),
     "claude-haiku-5-5": (0.10, 0.50, 0.01), "claude-haiku-4-5": (1, 5, 0.10),
