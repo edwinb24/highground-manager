@@ -18,6 +18,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -25,6 +26,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -57,6 +59,8 @@ _EVENT_LOCK = threading.Lock()
 PATTERNS = ("single", "builder_verifier", "parallel", "best_of_n", "council", "specialist_reviewers", "combined")
 SIZES = ("tiny", "small", "medium", "large")
 LEVELS = ("architecture", "types_lint", "test", "rule")
+RETRO_LISTS = ("conversation", "went_wrong", "retro")
+RETRO_STATUSES = ("open", "accepted", "rejected", "done")
 CATEGORIES = ("bug", "missed_requirement", "design", "repo_rule", "security", "performance", "missing_test",
               "documentation", "out_of_scope")
 _STR, _INT, _NUM = "str", "int", "num"
@@ -71,7 +75,10 @@ EVENT_SPECS = {
             "agents": _INT, "tokens": _INT, "minutes": _NUM, "cost": _NUM},
     "escape": {"repo": _STR, "causedByPr": _INT, "taskId": _STR, "stage": _STR, "issue": _STR, "category": _STR,
                "file": _STR, "pattern": _STR, "why": _STR},
-    "retro": {"suggestion": _STR, "why": _STR, "level": _STR, "repo": _STR},
+    "retro": {"id": _STR, "suggestion": _STR, "why": _STR, "evidence": _STR, "fix": _STR, "level": _STR, "repo": _STR,
+              "list": _STR, "rank": _INT, "top": _INT},
+    "retro_status": {"id": _STR, "status": _STR},
+    "retro_run": {"since": _STR, "cost": _NUM},
     "fix": {"pattern": _STR, "level": _STR},
 }
 EVENT_REQUIRED = {
@@ -81,6 +88,8 @@ EVENT_REQUIRED = {
     "run": ("repo", "tokens"),
     "escape": ("repo", "causedByPr"),
     "retro": ("suggestion",),
+    "retro_status": ("id", "status"),
+    "retro_run": ("since",),
     "fix": ("pattern", "level"),
 }
 EVENT_ENUMS = {
@@ -91,6 +100,8 @@ EVENT_ENUMS = {
     "level": LEVELS,
     "stage": ("user", "after_deploy"),
     "size": SIZES,
+    "list": RETRO_LISTS,
+    "status": RETRO_STATUSES,
 }
 
 
@@ -177,8 +188,8 @@ def validate_event(event) -> dict:
         allowed = PATTERNS if (kind, key) == ("run", "pattern") else EVENT_ENUMS.get(key)
         if allowed and value not in allowed and not (key == "size" and value == ""):
             raise ValueError(f"{key} must be one of {allowed}")
-        if key in ("round",) and value < 1:
-            raise ValueError("round must be 1 or more")
+        if key in ("round", "rank", "top") and value < 1:
+            raise ValueError(f"{key} must be 1 or more")
         if want in (_INT, _NUM) and value < 0:
             raise ValueError(f"{key} must not be negative")
         clean[key] = value
@@ -191,8 +202,10 @@ def validate_event(event) -> dict:
 
 
 def append_event(data_dir: Path, event: dict) -> dict:
-    """Validate an event, add `at` and append it to events.jsonl."""
+    """Validate an event, add `at` and append it to events.jsonl. A suggestion also gets an `id`, for the user's decision."""
     clean = validate_event(event)
+    if clean["kind"] == "retro":
+        clean.setdefault("id", uuid.uuid4().hex[:10])
     clean.setdefault("at", iso(now_utc()))
     data_dir = Path(data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -730,9 +743,27 @@ def cost_tab(data: dict, weeks: set) -> dict:
             "list": sorted(rows, key=lambda r: -r["cost"])}
 
 
+def retro_statuses(events) -> dict:
+    """{suggestion id: the last decision of the user}."""
+    return {e["id"]: e for e in events if e.get("kind") == "retro_status" and e.get("id")}
+
+
 def retro_tab(data: dict, weeks: set) -> dict:
-    found = sorted(in_weeks(data["retros"], weeks), key=lambda e: e["at"], reverse=True)
-    return {"list": [{key: e.get(key) or "" for key in ("suggestion", "why", "level", "repo")} for e in found]}
+    """The suggestions per list, newest day first and then by rank. One that /retro saved by hand has no rank and goes last."""
+    rows = []
+    for e in in_weeks(data["retros"], weeks):
+        row = {key: e.get(key) or "" for key in ("id", "suggestion", "why", "evidence", "fix", "level", "repo")}
+        rows.append({**row, "list": e.get("list") or "retro", "rank": e.get("rank"), "top": e.get("top"), "day": e["day"].isoformat(),
+                     "status": data["retroStatuses"].get(e.get("id"), {}).get("status", "open")})
+
+    def ranked(found, key):
+        found.sort(key=lambda row: row[key] or math.inf)
+        return sorted(found, key=lambda row: row["day"], reverse=True)
+
+    runs = sorted(in_weeks(data["retroRuns"], weeks), key=lambda e: e["at"])
+    return {"lists": {"top": ranked([row for row in rows if row["top"]], "top"),
+                      **{name: ranked([row for row in rows if row["list"] == name], "rank") for name in RETRO_LISTS}},
+            "run": {key: runs[-1].get(key) for key in ("at", "since", "cost")} if runs else None}
 
 
 TABS = {"errors": errors_tab, "merge": merge_tab, "reviews": reviews_tab, "cost": cost_tab, "retro": retro_tab}
@@ -879,6 +910,7 @@ def compute_report(ctx: dict) -> dict:
         "commits": [{"repo": repo, "day": local_day(at, ctx["zone"])} for repo in ctx["repos"]
                     for at in ctx["github"].get(repo, {}).get("commits") or []],
         "gates": events_of(ctx, "gate"), "reviews": events_of(ctx, "review"), "retros": events_of(ctx, "retro"),
+        "retroRuns": events_of(ctx, "retro_run"), "retroStatuses": retro_statuses(ctx["events"]),
         "rejectedBranches": rejected_branches(ctx), "costs": task_costs(events_of(ctx, "run"), closed), "starts": recording_starts(ctx, errors),
         "was_changed": lambda task: task["key"] in changed_prs or task["id"] in changed_ids,
     }

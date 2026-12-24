@@ -195,10 +195,37 @@ class CostAndRetroTests(unittest.TestCase):
         out = report(tasks=[canceled, task(2, status="canceled", doneAt=None)])  # no canceledAt: not closed
         self.assertEqual([(week["week"], week["tasks"], week["canceled"]) for week in out["trend"]], [(THIS, 1, 1)])
 
-    def test_retro_suggestions_of_the_week(self):
-        events = [{"kind": "retro", "suggestion": "Add a rule", "level": "rule", "at": ts(1)}, {"kind": "retro", "suggestion": "Old", "at": ts(8)}]
-        self.assertEqual(report(tab="retro", events=events)["list"], [{"suggestion": "Add a rule", "why": "", "level": "rule", "repo": ""}])
-        self.assertEqual(len(report("all", "retro", events=events, issues=[issue("a", 8)])["list"]), 2)
+    def suggestion(self, name, days_ago=1, **fields):
+        return {"kind": "retro", "id": name, "suggestion": name, "at": ts(days_ago), **fields}
+
+    def names(self, tab):
+        return {key: [row["id"] for row in rows] for key, rows in tab["lists"].items()}
+
+    def test_retro_lists_are_ranked_and_the_top_10_repeats_them(self):
+        events = [self.suggestion("c2", list="conversation", rank=2), self.suggestion("c1", list="conversation", rank=1, top=2),
+                  self.suggestion("w1", list="went_wrong", rank=1, top=1), self.suggestion("r1", list="retro", rank=1)]
+        self.assertEqual(self.names(report(tab="retro", events=events)),
+                         {"top": ["w1", "c1"], "conversation": ["c1", "c2"], "went_wrong": ["w1"], "retro": ["r1"]})
+
+    def test_a_suggestion_that_retro_saved_by_hand_goes_last_in_its_list(self):
+        events = [{"kind": "retro", "suggestion": "By hand", "level": "rule", "at": ts(1)}, self.suggestion("r1", list="retro", rank=1)]
+        tab = report(tab="retro", events=events)
+        self.assertEqual(self.names(tab)["retro"], ["r1", ""])
+        self.assertEqual((tab["lists"]["retro"][1]["level"], tab["lists"]["retro"][1]["rank"], tab["lists"]["top"]), ("rule", None, []))
+
+    def test_retro_shows_the_week_and_all_weeks_newest_first(self):
+        events = [self.suggestion("old", 8, list="retro", rank=1), self.suggestion("new", list="retro", rank=2)]
+        self.assertEqual(self.names(report(tab="retro", events=events))["retro"], ["new"])
+        self.assertEqual(self.names(report("all", "retro", events=events, issues=[issue("a", 8)]))["retro"], ["new", "old"])
+
+    def test_retro_keeps_the_last_decision_and_the_last_run(self):
+        events = [self.suggestion("a", list="retro", rank=1), self.suggestion("b", list="retro", rank=2),
+                  {"kind": "retro_status", "id": "a", "status": "accepted", "at": ts(1)}, {"kind": "retro_status", "id": "a", "status": "done", "at": ts(0)},
+                  {"kind": "retro_run", "since": ts(8), "cost": 5.5, "at": ts(1)}]
+        tab = report(tab="retro", events=events)
+        self.assertEqual([row["status"] for row in tab["lists"]["retro"]], ["done", "open"])
+        self.assertEqual(tab["run"], {"at": ts(1), "since": ts(8), "cost": 5.5})
+        self.assertIsNone(report(tab="retro")["run"])
 
 
 class OverviewTests(unittest.TestCase):
@@ -310,6 +337,8 @@ class EventTests(unittest.TestCase):
                {"kind": "fix", "pattern": "single", "level": "bad"}, {"kind": "fix", "pattern": "x"},
                {"kind": "change", "repo": "r", "pr": 1, "reason": "x", "category": "nope"}, {"kind": "change", "repo": "r", "pr": 1, "reason": "x"},
                {"kind": "gate", "repo": "r", "pr": 1, "decision": "pass", "marked": "robot"}, {"kind": "retro", "why": "x"},
+               {"kind": "retro", "suggestion": "x", "list": "top"}, {"kind": "retro", "suggestion": "x", "rank": 0},
+               {"kind": "retro_status", "id": "x", "status": "maybe"}, {"kind": "retro_status", "status": "done"},
                {"kind": "run", "repo": "r", "pr": 1, "tokens": 5, "pattern": "naming-rules.md"}, "text"]
         for event in bad:
             with self.assertRaises(ValueError, msg=str(event)):
@@ -323,9 +352,14 @@ class EventTests(unittest.TestCase):
                       {"kind": "gate", "repo": "r", "pr": 1, "taskId": "t", "decision": "not_ready", "marked": "auto"},
                       {"kind": "change", "repo": "r", "pr": 1, "reason": "x", "category": "bug", "why": "y"},
                       {"kind": "retro", "suggestion": "x", "level": "rule"},
+                      {"kind": "retro", "id": "a", "suggestion": "x", "list": "went_wrong", "rank": 1, "top": 3, "fix": "y", "evidence": "z"},
+                      {"kind": "retro_status", "id": "a", "status": "rejected"},
+                      {"kind": "retro_run", "since": "2026-12-14T08:00:00+00:00", "cost": 5.2},
                       {"kind": "fix", "pattern": "naming-rules.md", "level": "test"}):
             metrics.append_event(self.dir, event)
-        self.assertEqual(len(metrics.read_jsonl(self.dir / "events.jsonl")), 7)
+        saved = metrics.read_jsonl(self.dir / "events.jsonl")
+        self.assertEqual(len(saved), 10)
+        self.assertTrue(next(e for e in saved if e["kind"] == "retro")["id"])  # a suggestion without an id gets one
 
     def test_malformed_lines_are_skipped(self):
         path = self.dir / "events.jsonl"
