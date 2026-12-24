@@ -403,11 +403,12 @@ const MetricsPage = (() => {
         if (!found.length) {
             box.append(empty(run ? 'The weekly run found nothing for this list.' : `There are no suggestions in ${periodName()}. The weekly run saves them, on Monday or the first day after it that this computer is on.`))
         }
-        const days = [...new Set(found.map(item => item.day))]
-        for (const day of days) {
-            if (days.length > 1) box.append(node('h4', 'metricsRetroDay', dayOf(day)))
+        const groups = [...new Set(found.map(item => item.group))]
+        for (const group of groups) {
+            const name = group.includes('T') ? `Weekly run of ${formatTime(group)}` : `Saved by /retro on ${dayOf(group)}`
+            if (groups.length > 1) box.append(node('h4', 'metricsRetroGroup', name))
             const list = node('ol', 'metricsRetroList')
-            list.append(...found.filter(item => item.day === day).map(retroItem))
+            list.append(...found.filter(item => item.group === group).map(retroItem))
             box.append(list)
         }
         bar.element.classList.add('metricsCardWide')
@@ -448,19 +449,26 @@ const MetricsPage = (() => {
             return option
         }))
         select.value = item.status
-        select.addEventListener('change', () => saveDecision(item, select))
+        let isSaving = false
+        // The arrow keys change the value step by step. One save runs at a time, and the last value wins.
+        select.addEventListener('change', async () => {
+            if (isSaving) return
+            isSaving = true
+            while (select.value !== item.status) await saveDecision(item, select)
+            isSaving = false
+        })
         return select
     }
 
     async function saveDecision(item, select) {
         const status = select.value
-        select.disabled = true
         try {
             const response = await fetch('/api/events', {
                 method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({kind: 'retro_status', id: item.id, status}),
             })
             const data = await response.json().catch(() => ({}))
             if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`)
+            item.status = status
             // The same suggestion is in the Top 10, in its own list and in "All weeks".
             for (const report of Object.values(page.payload.reports)) {
                 for (const other of Object.values(report.retro.lists || {}).flat()) {
@@ -473,7 +481,6 @@ const MetricsPage = (() => {
             select.value = item.status
             page.unsaved = `Your decision was not saved: ${error.message}.`
         }
-        select.disabled = false
         renderHeader()
     }
 
@@ -641,12 +648,16 @@ const MetricsPage = (() => {
             if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`)
             if (!data.reports) throw new Error('the server runs an older version, so restart Highground')
             if (request !== page.request || !page.open) return
+            // Drawing the same data again would close the open details and take the focus away.
+            const shown = ({weeks, trend, recordedFrom, reports}) => JSON.stringify([weeks, trend, recordedFrom, reports])
+            const isSame = Boolean(page.payload) && shown(page.payload) === shown(data)
+            if (isSame) data.reports = page.payload.reports
             page.payload = data
             page.failure = null
             page.loadedAt = Date.now()
             if (!data.reports[page.period]) page.period = data.defaultWeek
             renderControls()
-            renderBody()
+            if (!isSame) renderBody()
         } catch (error) {
             if (request !== page.request || !page.open || error.name === 'AbortError') return
             page.failure = error.message || 'Unknown error'

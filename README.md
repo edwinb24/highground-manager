@@ -255,7 +255,7 @@ The Metrics page also uses these files in `data/`. All are plain text, one JSON 
 | `events.jsonl` | `POST /api/events` | Review, gate, change, run, escape, retro and fix events (see "Event fields"). |
 | `issues-archive.jsonl` | `metrics.py` | A copy of the new lines from the weekly review's `issues.jsonl` and `batch.jsonl`, without duplicates. The folder is `reviewsDir` in the settings, or the environment variable `HIGHGROUND_REVIEWS_DIR`. Without one, nothing is copied. |
 | `friction.json` | `collect.py` | Interruptions, failed and denied tool calls and expensive steps per session, for 60 days (one JSON object). |
-| `retro-state.json`, `retro.log` | `retro.py` | The finished steps of this week's run, and the last 1,000 log lines. |
+| `retro-state.json`, `retro.log`, `retro.lock` | `retro.py` | The finished steps of this week's run, the last 1,000 log lines, and a mark that a run works now. |
 | `metrics-cache.json` | `metrics.py` | GitHub data, cached for 5 minutes. |
 
 ## Settings
@@ -328,7 +328,7 @@ A run has seven agents. They can only read files, and `retro.py` saves the resul
 - **Period:** from the end of the last finished run, or 7 days the first time, and 28 days at most. "What went wrong" also reads the older reports, to see what repeats.
 - **Your decisions:** each writer gets the suggestions of the last 90 days with your decision, so a rejected one doesn't come back.
 - **A failure** saves no suggestions. The next day repeats only the steps that failed, 3 tries a week at most. `data/retro.log` says why, and also why a suggestion was left out.
-- **Cost:** the page shows the estimate at API prices. A writer stops at 5 US dollars and a ranking agent at 1.
+- **Cost:** the page shows the estimate at API prices, with the failed steps but without a step that ran out of time. A writer stops at 5 US dollars and a ranking agent at 1.
 
 Run it now, also when this week's run is done:
 

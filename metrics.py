@@ -749,16 +749,16 @@ def retro_statuses(events) -> dict:
 
 
 def retro_tab(data: dict, weeks: set) -> dict:
-    """The suggestions per list, newest day first and then by rank. One that /retro saved by hand has no rank and goes last."""
+    """The suggestions per list, newest run first and then by rank. The ones that /retro saved by hand have no rank: they form one group per day."""
     rows = []
     for e in in_weeks(data["retros"], weeks):
         row = {key: e.get(key) or "" for key in ("id", "suggestion", "why", "evidence", "fix", "level", "repo")}
-        rows.append({**row, "list": e.get("list") or "retro", "rank": e.get("rank"), "top": e.get("top"), "day": e["day"].isoformat(),
+        rows.append({**row, "list": e.get("list") or "retro", "rank": e.get("rank"), "top": e.get("top"), "group": e["at"] if e.get("rank") else e["day"].isoformat(),
                      "status": data["retroStatuses"].get(e.get("id"), {}).get("status", "open")})
 
     def ranked(found, key):
         found.sort(key=lambda row: row[key] or math.inf)
-        return sorted(found, key=lambda row: row["day"], reverse=True)
+        return sorted(found, key=lambda row: row["group"], reverse=True)  # "2026-12-14T…" sorts above "2026-12-14"
 
     runs = sorted(in_weeks(data["retroRuns"], weeks), key=lambda e: e["at"])
     return {"lists": {"top": ranked([row for row in rows if row["top"]], "top"),

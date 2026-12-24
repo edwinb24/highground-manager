@@ -218,6 +218,11 @@ class CostAndRetroTests(unittest.TestCase):
         self.assertEqual(self.names(report(tab="retro", events=events))["retro"], ["new"])
         self.assertEqual(self.names(report("all", "retro", events=events, issues=[issue("a", 8)]))["retro"], ["new", "old"])
 
+    def test_two_runs_on_one_day_keep_their_own_ranks(self):
+        events = [self.suggestion(f"{name}{rank}", list="retro", rank=rank, at=ts(1, hours)) for name, hours in (("early", 2), ("late", 1)) for rank in (1, 2)]
+        by_hand = {"kind": "retro", "id": "hand", "suggestion": "x", "at": ts(1)}
+        self.assertEqual(self.names(report(tab="retro", events=[by_hand, *events]))["retro"], ["late1", "late2", "early1", "early2", "hand"])
+
     def test_retro_keeps_the_last_decision_and_the_last_run(self):
         events = [self.suggestion("a", list="retro", rank=1), self.suggestion("b", list="retro", rank=2),
                   {"kind": "retro_status", "id": "a", "status": "accepted", "at": ts(1)}, {"kind": "retro_status", "id": "a", "status": "done", "at": ts(0)},

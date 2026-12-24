@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -25,6 +26,8 @@ DATA = collect.DATA
 SKILLS = Path.home() / ".claude" / "skills"
 STATE_NAME = "retro-state.json"
 LOG_NAME = "retro.log"
+LOCK_NAME = "retro.lock"
+LOCK_HOURS = 3  # longer than a run can take, so an older lock is from a run that was cut off
 MODEL = "opus"
 LISTS = {"conversation": "conversation-retro", "went_wrong": "went-wrong-retro", "retro": "retro"}
 TOP = 10
@@ -94,13 +97,25 @@ RANK_ONE = "This is one list. Rank all the relevant ones."
 RANK_TOP = "These are the best suggestions of three lists, each with its `list` and its `rank` there. Rank the 10 that are most useful overall. When two lists make the same suggestion, keep the better text and drop the other."
 
 
+_LOG_LOCK = threading.Lock()
+
+
+class AgentError(RuntimeError):
+    """An agent that failed. It can still have cost money."""
+
+    def __init__(self, text, cost):
+        super().__init__(text)
+        self.cost = cost
+
+
 def log(text):
     line = f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} {text}"
     if sys.stdout:
         print(line)
     path = DATA / LOG_NAME
-    lines = path.read_text(encoding="utf-8").splitlines()[-999:] if path.exists() else []
-    path.write_text("\n".join([*lines, line]) + "\n", encoding="utf-8")
+    with _LOG_LOCK:
+        lines = path.read_text(encoding="utf-8").splitlines()[-999:] if path.exists() else []
+        path.write_text("\n".join([*lines, line]) + "\n", encoding="utf-8")
 
 
 def ask(prompt, schema, tools, minutes, budget):
@@ -117,9 +132,10 @@ def ask(prompt, schema, tools, minutes, budget):
         result = json.loads(done.stdout)
     except ValueError:
         result = {}
+    cost = float(result.get("total_cost_usd") or 0)
     if done.returncode or result.get("is_error") or not isinstance(result.get("structured_output"), dict):
-        raise RuntimeError(f"claude exit {done.returncode}: {collect.redact(str(result.get('result') or result.get('subtype') or done.stderr or done.stdout))[:300]}")
-    return result["structured_output"], float(result.get("total_cost_usd") or 0)
+        raise AgentError(f"claude exit {done.returncode}: {collect.redact(str(result.get('result') or result.get('subtype') or done.stderr or done.stdout))[:300]}", cost)
+    return result["structured_output"], cost
 
 
 # ---- what the writers read ------------------------------------------------------
@@ -241,7 +257,13 @@ def do_steps(run, state):
 
     def step(name, work):
         if name not in run["done"]:
-            rows, cost = work()
+            try:
+                rows, cost = work()
+            except AgentError as error:
+                with lock:
+                    run["cost"] += error.cost
+                    save_state(state)
+                raise
             with lock:
                 run["done"][name] = rows
                 run["cost"] += cost
@@ -276,7 +298,42 @@ def events_of(run, lists, top):
     return [*out, {"kind": "retro_run", "since": run["since"], "cost": round(run["cost"], 2), "at": at}]
 
 
+def save_events(events):
+    """Add the events that are not there yet: a try that was cut off while it saved can be repeated."""
+    saved = metrics.read_jsonl(DATA / metrics.EVENTS_NAME)
+    known = {event.get("id") for event in saved if event.get("kind") == "retro"}
+    runs = {event.get("at") for event in saved if event.get("kind") == "retro_run"}
+    for event in events:
+        if (event["at"] in runs) if event["kind"] == "retro_run" else (event["id"] in known):
+            continue
+        metrics.append_event(DATA, event)
+
+
+def take_lock():
+    """True when no other run works. Two runs at once would both pay for seven agents."""
+    path = DATA / LOCK_NAME
+    if path.exists() and time.time() - path.stat().st_mtime > LOCK_HOURS * 3600:
+        path.unlink(missing_ok=True)
+    try:
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL))
+    except FileExistsError:
+        return False
+    return True
+
+
 def main(force=False, dry=False):
+    if dry:
+        return weekly(force, dry)
+    if not take_lock():
+        log("Nothing to do: another run works now.")
+        return 1
+    try:
+        return weekly(force, dry)
+    finally:
+        (DATA / LOCK_NAME).unlink(missing_ok=True)
+
+
+def weekly(force, dry):
     now, state = metrics.now_utc(), load_state()
     week = metrics.week_of(metrics.local_day(now)).isoformat()
     if state["run"] and state["run"]["week"] != week:
@@ -297,15 +354,17 @@ def main(force=False, dry=False):
     log(f"Run for {run['since']} to {run['until']}, try {run['tries']}.")
     try:
         friction.update(collect.LOGS, DATA, now.timestamp(), collect.redact)
+    except OSError as error:  # the hourly collector saved most of it already
+        log(f"Friction was not updated: {error}")
+    try:
         lists, top = do_steps(run, state)
         events = [metrics.validate_event(event) for event in events_of(run, lists, top)]
+        save_events(events)
+        state.update(week=week, until=run["until"], run=None)
+        save_state(state)
     except Exception as error:  # noqa: BLE001 - the log is the only place that shows it
         log(f"Failed: {collect.redact(str(error))[:900]}")
         return 1
-    for event in events:
-        metrics.append_event(DATA, event)
-    state.update(week=week, until=run["until"], run=None)
-    save_state(state)
     log(f"Saved {len(events) - 1} suggestions, {len(top)} of them in the top 10. Estimated cost: ${run['cost']:.2f}.")
     return 0
 

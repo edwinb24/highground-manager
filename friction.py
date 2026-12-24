@@ -103,7 +103,7 @@ def load(data_dir):
 
 def save(data_dir, sessions):
     path = Path(data_dir) / FRICTION_NAME
-    temp = path.with_suffix(".tmp")
+    temp = path.with_suffix(f".{os.getpid()}.tmp")  # collect.py and retro.py can save at the same time
     temp.write_text(json.dumps(sessions, ensure_ascii=False), encoding="utf-8")
     os.replace(temp, path)
 

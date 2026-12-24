@@ -106,6 +106,49 @@ class RetroTests(unittest.TestCase):
         self.assertNotIn("$ARGUMENTS", prompt)
         self.assertNotIn("name: went-wrong-retro", prompt)
 
+    def test_a_save_that_breaks_is_logged_and_repeated_without_duplicates(self):
+        real, left = metrics.append_event, [3]
+
+        def locked(*args):
+            left[0] -= 1
+            if left[0] < 0:
+                raise PermissionError("locked")
+            return real(*args)
+
+        with mock.patch.object(metrics, "append_event", locked):
+            self.assertEqual(retro.main(), 1)
+        self.assertIn("Failed: locked", (self.data / "retro.log").read_text(encoding="utf-8"))
+        self.calls.clear()
+        self.assertEqual((retro.main(), self.calls), (0, []))
+        self.assertEqual((len(self.events()), len({e["id"] for e in self.events()}), len(self.events("retro_run"))), (6, 6, 1))
+
+    def test_a_second_run_at_the_same_time_does_nothing(self):
+        self.assertTrue(retro.take_lock())
+        self.assertEqual((retro.main(), self.calls), (1, []))
+        with mock.patch.object(retro.time, "time", lambda: 1e11):  # a lock that a dead run left behind
+            self.assertEqual(retro.main(), 0)
+        self.assertFalse((self.data / retro.LOCK_NAME).exists())
+
+    def test_the_cost_of_a_failed_agent_counts(self):
+        good = self.ask
+
+        def expensive(prompt, schema, *rest):
+            if self.broken and schema is retro.WRITER_SCHEMA and "Rules of retro " in prompt:
+                raise retro.AgentError("over budget", 5.0)
+            return good(prompt, schema, *rest)
+
+        self.broken = "x"
+        with mock.patch.object(retro, "ask", expensive):
+            self.assertEqual(retro.main(), 1)
+            self.broken = ""
+            self.assertEqual(retro.main(), 0)
+        self.assertEqual(self.events("retro_run")[0]["cost"], 8.4)
+
+    def test_threads_keep_every_log_line(self):
+        with retro.ThreadPoolExecutor(3) as pool:
+            list(pool.map(retro.log, [f"line {n}" for n in range(90)]))
+        self.assertEqual(len((self.data / "retro.log").read_text(encoding="utf-8").splitlines()), 90)
+
     def test_the_order_ignores_unknown_ids_and_keeps_forgotten_ones(self):
         rows = [{"id": key, "suggestion": key} for key in "abcd"]
         answer = {"ranking": ["c", "x", "c", "a"], "dropped": [{"id": "b", "reason": "weak"}, {"id": "a", "reason": "?"}]}
